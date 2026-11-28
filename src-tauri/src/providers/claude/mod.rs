@@ -3,6 +3,7 @@ pub mod auth;
 mod client;
 mod local_usage;
 mod mapper;
+mod resets;
 
 use std::{
     path::PathBuf,
@@ -87,6 +88,16 @@ fn definition_for(id: &str, display_name: &str, fallback_enabled: bool) -> Provi
                 false,
                 "E",
             ),
+            MetricDefinition::value(
+                "claude.rateLimitResets",
+                "Rate Limit Resets",
+                "rateLimitResets",
+                true,
+                MetricSection::OnDemand,
+                false,
+                "R",
+                Some("resets"),
+            ),
             MetricDefinition::trend("claude.trend"),
             MetricDefinition::usage(
                 "claude.today",
@@ -131,6 +142,7 @@ use self::{
     client::ClaudeClient,
     local_usage::scan_local_usage,
     mapper::map_usage,
+    resets::ResetGrantStatus,
 };
 use crate::providers::log_usage::scan_or_cached_usage;
 
@@ -175,6 +187,18 @@ pub struct ClaudeProvider {
     cached_credential_fingerprint: Mutex<Option<[u8; 32]>>,
     last_good: Mutex<Option<ProviderSnapshot>>,
     rate_limited_until: Mutex<Option<chrono::DateTime<Utc>>>,
+    reset_grants: Mutex<ResetGrantsCache>,
+}
+
+/// How often the reset grants are read. Anthropic rate-limits that request hard when polled.
+const RESET_GRANTS_INTERVAL: Duration = Duration::hours(1);
+
+#[derive(Default)]
+struct ResetGrantsCache {
+    /// When the grants were last asked for; `None` makes the next refresh ask.
+    asked_at: Option<chrono::DateTime<Utc>>,
+    /// The last answer; a failed read keeps it.
+    status: Option<ResetGrantStatus>,
 }
 
 struct ClaudeRuntimeConfig {
@@ -282,6 +306,7 @@ impl ClaudeProvider {
             cached_credential_fingerprint: Mutex::new(None),
             last_good: Mutex::new(None),
             rate_limited_until: Mutex::new(None),
+            reset_grants: Mutex::new(ResetGrantsCache::default()),
         }
     }
 
@@ -503,19 +528,61 @@ impl ClaudeProvider {
                 refreshed_at: now,
             });
         }
-        self.build_snapshot(status, &body, credential, usage, warnings, now)
+        let mut mapped = map_usage(status, &body, &credential.oauth)?;
+        mapped.value_metrics.extend(
+            self.reset_grants(token, config, &user_agent, now)
+                .map(|grants| grants.metric(now)),
+        );
+        Ok(self.build_snapshot(mapped, usage, warnings, now))
+    }
+
+    /// The account's reset grants, read at most once per [`RESET_GRANTS_INTERVAL`]. A failed read
+    /// keeps the last answer and never fails the refresh.
+    fn reset_grants(
+        &self,
+        token: &str,
+        config: &auth::ClaudeOAuthConfig,
+        user_agent: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Option<ResetGrantStatus> {
+        {
+            let cache = self.reset_grants.lock().ok()?;
+            if cache
+                .asked_at
+                .is_some_and(|asked_at| now < asked_at + RESET_GRANTS_INTERVAL)
+            {
+                return cache.status.clone();
+            }
+        }
+        let answer = self.client.fetch_reset_grants(token, config, user_agent);
+        let mut cache = self.reset_grants.lock().ok()?;
+        match answer {
+            Ok((status, body)) if status.is_success() => {
+                cache.status = ResetGrantStatus::parse(body.get("cedar_ember"));
+                cache.asked_at = Some(now);
+            }
+            Ok((status, _)) => {
+                crate::app_warn!(
+                    "provider:claude",
+                    "reset grants request returned HTTP {}; retrying in an hour",
+                    status.as_u16()
+                );
+                cache.asked_at = Some(now);
+            }
+            // Before the first answer, a read that cannot connect stays due for the next refresh.
+            Err(_) if cache.status.is_none() => {}
+            Err(_) => cache.asked_at = Some(now),
+        }
+        cache.status.clone()
     }
 
     fn build_snapshot(
         &self,
-        status: StatusCode,
-        body: &serde_json::Value,
-        credential: &ClaudeCredential,
+        mapped: mapper::ClaudeMappedUsage,
         usage: crate::models::UsageHistory,
         warnings: Vec<String>,
         now: chrono::DateTime<Utc>,
-    ) -> Result<ProviderSnapshot, ClaudeError> {
-        let mapped = map_usage(status, body, &credential.oauth)?;
+    ) -> ProviderSnapshot {
         let snapshot = ProviderSnapshot {
             provider_id: self.provider_id().into(),
             plan: mapped.plan,
@@ -533,7 +600,7 @@ impl ClaudeProvider {
         if let Ok(mut until) = self.rate_limited_until.lock() {
             *until = None;
         }
-        Ok(snapshot)
+        snapshot
     }
 
     fn activate_live_usage_cache(&self, fingerprint: [u8; 32]) {
@@ -557,6 +624,9 @@ impl ClaudeProvider {
         }
         if let Ok(mut until) = self.rate_limited_until.lock() {
             *until = None;
+        }
+        if let Ok(mut grants) = self.reset_grants.lock() {
+            *grants = ResetGrantsCache::default();
         }
     }
 }
@@ -888,7 +958,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let length = stream.read(&mut bytes).unwrap();
                 let request = String::from_utf8_lossy(&bytes[..length]).to_ascii_lowercase();
-                assert!(request.starts_with("get /usage "));
+                assert!(request.starts_with("get /api/oauth/usage "));
                 assert!(request.contains("authorization: bearer new-token\r\n"));
                 write_http_response(&mut stream, 42);
             }
@@ -916,9 +986,7 @@ mod tests {
             pricing,
             ClaudeClient::new().unwrap(),
         ));
-        let config = ClaudeOAuthConfig {
-            usage_url: format!("{base}/usage"),
-        };
+        let config = ClaudeOAuthConfig::new(&base);
         let refresh = thread::spawn(move || provider.refresh_inner_with_config(&config));
 
         first_request_rx
@@ -953,5 +1021,105 @@ mod tests {
             fs::read_to_string(credential_path).unwrap(),
             expected_credentials
         );
+    }
+
+    /// Serves one canned JSON body per connection, in order, and returns each request's head.
+    fn serve_json(bodies: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            bodies
+                .into_iter()
+                .map(|body| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut bytes = [0_u8; 4096];
+                    let length = stream.read(&mut bytes).unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    String::from_utf8_lossy(&bytes[..length]).to_ascii_lowercase()
+                })
+                .collect()
+        });
+        (base, server)
+    }
+
+    fn scoped_provider(directory: &std::path::Path) -> ClaudeProvider {
+        let account_root = directory.join("account");
+        fs::create_dir_all(&account_root).unwrap();
+        fs::write(
+            account_root.join(".credentials.json"),
+            credential_json("token", "refresh", "pro"),
+        )
+        .unwrap();
+        fs::write(
+            account_root.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"account-a","organizationUuid":"org-a"},"lastReleaseNotesSeen":"9.9.9"}"#,
+        )
+        .unwrap();
+        let credential_scope = ClaudeCredentialScope::ConfigDir {
+            path: account_root.clone(),
+            keychain_literal: account_root.to_string_lossy().into_owned(),
+        };
+        ClaudeProvider::new_scoped(
+            ClaudeRuntimeConfig {
+                definition: definition(),
+                account_identity: accounts::identity_for_scope(&credential_scope),
+                credential_scope,
+                log_roots: vec![account_root],
+                include_standard_logs: false,
+                include_pi: false,
+            },
+            Arc::new(Storage::open(&directory.join("openquota.db")).unwrap()),
+            Arc::new(
+                PricingStore::new_without_refresh_for_test(directory.join("pricing")).unwrap(),
+            ),
+            ClaudeClient::new().unwrap(),
+        )
+    }
+
+    #[test]
+    fn reset_grants_are_read_with_the_cli_agent_at_most_once_an_hour() {
+        let directory = tempdir().unwrap();
+        let provider = scoped_provider(directory.path());
+        let usage = r#"{"five_hour":{"utilization":5,"resets_at":"2099-01-01T00:00:00Z"}}"#;
+        let grants = r#"{"cedar_ember":{"eligible":true,"grants":[{"id":"full-reset","resets_left":1,"ends_at":"2099-02-01T00:00:00Z"}]}}"#;
+        let (base, server) = serve_json(vec![usage.into(), grants.into(), usage.into()]);
+        let config = ClaudeOAuthConfig::new(&base);
+
+        let first = provider.refresh_inner_with_config(&config).unwrap();
+        let second = provider.refresh_inner_with_config(&config).unwrap();
+
+        for snapshot in [&first, &second] {
+            let resets = snapshot
+                .value_metrics
+                .iter()
+                .find(|metric| metric.id == "rateLimitResets")
+                .unwrap();
+            assert_eq!(resets.values[0].number, 1.0);
+            assert_eq!(
+                resets.expiries_at[0].to_rfc3339(),
+                "2099-02-01T00:00:00+00:00"
+            );
+        }
+        let requests = server.join().unwrap();
+        let targets = requests
+            .iter()
+            .map(|request| request.split_whitespace().nth(1).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                "/api/oauth/usage",
+                "/api/oauth/usage?cedar_ember=1&skip_spend=1",
+                "/api/oauth/usage"
+            ]
+        );
+        assert!(requests
+            .iter()
+            .all(|request| request.contains("user-agent: claude-cli/9.9.9 (external, cli)\r\n")));
     }
 }

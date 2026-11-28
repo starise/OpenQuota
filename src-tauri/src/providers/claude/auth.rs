@@ -162,7 +162,25 @@ fn update_text(fingerprint: &mut Sha256, value: &str) {
 }
 
 pub struct ClaudeOAuthConfig {
-    pub usage_url: String,
+    api_base: String,
+}
+
+impl ClaudeOAuthConfig {
+    pub fn new(api_base: &str) -> Self {
+        Self {
+            api_base: api_base.trim_end_matches('/').to_owned(),
+        }
+    }
+
+    pub fn usage_url(&self) -> String {
+        format!("{}/api/oauth/usage", self.api_base)
+    }
+
+    /// The usage request Claude Code sends when it checks for a reset to offer: `cedar_ember=1`
+    /// opts in to the reset grants, `skip_spend=1` drops the spend figures it does not need.
+    pub fn reset_grants_url(&self) -> String {
+        format!("{}?cedar_ember=1&skip_spend=1", self.usage_url())
+    }
 }
 
 pub(super) fn has_local_credentials(scope: &ClaudeCredentialScope) -> bool {
@@ -286,9 +304,9 @@ fn load_candidates_with_environment(
 
 pub fn oauth_config() -> Result<ClaudeOAuthConfig, ClaudeError> {
     let (base, _) = resolved_oauth_settings();
-    let usage_url = format!("{base}/api/oauth/usage");
-    validate_http_url(&usage_url)?;
-    Ok(ClaudeOAuthConfig { usage_url })
+    let config = ClaudeOAuthConfig::new(&base);
+    validate_http_url(&config.usage_url())?;
+    Ok(config)
 }
 
 fn resolved_oauth_settings() -> (String, &'static str) {

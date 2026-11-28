@@ -33,23 +33,50 @@ impl ClaudeClient {
         config: &ClaudeOAuthConfig,
         user_agent: &str,
     ) -> Result<(StatusCode, Value, Option<u64>), ClaudeError> {
+        self.get_json(&config.usage_url(), token, user_agent, "usage")
+    }
+
+    /// Reads the account's rate limit reset grants. Anthropic rate-limits this request hard, so
+    /// callers ask at most once an hour.
+    pub fn fetch_reset_grants(
+        &self,
+        token: &str,
+        config: &ClaudeOAuthConfig,
+        user_agent: &str,
+    ) -> Result<(StatusCode, Value), ClaudeError> {
+        self.get_json(
+            &config.reset_grants_url(),
+            token,
+            user_agent,
+            "reset grants",
+        )
+        .map(|(status, body, _)| (status, body))
+    }
+
+    fn get_json(
+        &self,
+        url: &str,
+        token: &str,
+        user_agent: &str,
+        what: &str,
+    ) -> Result<(StatusCode, Value, Option<u64>), ClaudeError> {
         let started = std::time::Instant::now();
         let response = self
             .client
-            .get(&config.usage_url)
+            .get(url)
             .bearer_auth(token.trim())
             .header("Accept", "application/json")
             .header("anthropic-beta", "oauth-2025-04-20")
             .header("User-Agent", user_agent)
             .send()
             .map_err(|_| {
-                crate::app_warn!("http", "claude usage request failed (transport)");
+                crate::app_warn!("http", "claude {what} request failed (transport)");
                 ClaudeError::ConnectionFailed
             })?;
         let status = response.status();
         crate::app_debug!(
             "http",
-            "claude usage HTTP {} ({}ms)",
+            "claude {what} HTTP {} ({}ms)",
             status.as_u16(),
             started.elapsed().as_millis()
         );
@@ -110,9 +137,7 @@ mod tests {
     };
 
     fn config(base: &str) -> ClaudeOAuthConfig {
-        ClaudeOAuthConfig {
-            usage_url: format!("{base}/usage"),
-        }
+        ClaudeOAuthConfig::new(base)
     }
 
     #[test]

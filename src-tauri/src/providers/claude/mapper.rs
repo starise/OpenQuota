@@ -166,7 +166,7 @@ fn number(value: &Value) -> Option<f64> {
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
-fn reset_date(value: &Value) -> Option<DateTime<Utc>> {
+pub(super) fn reset_date(value: &Value) -> Option<DateTime<Utc>> {
     if let Some(text) = value.as_str() {
         return DateTime::parse_from_rfc3339(text.trim())
             .ok()
