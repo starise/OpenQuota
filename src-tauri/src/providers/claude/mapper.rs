@@ -40,27 +40,23 @@ pub fn map_usage(
         object.get("seven_day"),
         7 * 24 * 60 * 60,
     );
-    append_window(
-        &mut quotas,
-        "sonnet",
-        "Sonnet",
-        object.get("seven_day_sonnet"),
-        7 * 24 * 60 * 60,
-    );
-    if let Some(limits) = object.get("limits").and_then(Value::as_array) {
-        if let Some(limit) = limits.iter().find(|limit| {
-            limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped")
-                && limit
-                    .pointer("/scope/model/display_name")
-                    .and_then(Value::as_str)
-                    == Some("Fable")
-        }) {
+    for (id, model) in [("sonnet", "Sonnet"), ("fable", "Fable")] {
+        if let Some(limit) = scoped_weekly_limit(object.get("limits"), model) {
             append_percent(
                 &mut quotas,
-                "fable",
-                "Fable",
+                id,
+                model,
                 limit.get("percent").and_then(number),
                 limit.get("resets_at").and_then(reset_date),
+                7 * 24 * 60 * 60,
+            );
+        } else if id == "sonnet" {
+            // Older answers report the Sonnet week as a top-level window.
+            append_window(
+                &mut quotas,
+                id,
+                model,
+                object.get("seven_day_sonnet"),
                 7 * 24 * 60 * 60,
             );
         }
@@ -111,6 +107,18 @@ pub fn map_usage(
         ),
         quotas,
         value_metrics,
+    })
+}
+
+/// A model's weekly limit from the `limits` array, where Anthropic now reports per-model weeks
+/// (`kind: "weekly_scoped"`, named by `scope.model.display_name`).
+fn scoped_weekly_limit<'a>(limits: Option<&'a Value>, model: &str) -> Option<&'a Value> {
+    limits?.as_array()?.iter().find(|limit| {
+        limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped")
+            && limit
+                .pointer("/scope/model/display_name")
+                .and_then(Value::as_str)
+                == Some(model)
     })
 }
 
@@ -240,6 +248,36 @@ mod tests {
         assert_eq!(mapped.quotas[4].used_percent, 25.0);
         assert_eq!(mapped.quotas[4].used_value, Some(12.5));
         assert!(mapped.value_metrics.is_empty());
+    }
+
+    #[test]
+    fn reads_model_weeks_from_limits_before_the_legacy_sonnet_window() {
+        let scoped = |model: &str, percent: u8| {
+            serde_json::json!({
+                "kind": "weekly_scoped",
+                "group": "weekly",
+                "percent": percent,
+                "resets_at": "2099-01-05T12:00:00+00:00",
+                "scope": {"model": {"display_name": model}}
+            })
+        };
+        let body = serde_json::json!({
+            "seven_day_sonnet": {"utilization": 99},
+            "limits": [scoped("Sonnet", 12), scoped("Fable", 34)]
+        });
+        let mapped = map_usage(StatusCode::OK, &body, &ClaudeOAuth::default()).unwrap();
+        let percents = mapped
+            .quotas
+            .iter()
+            .map(|quota| (quota.id.as_str(), quota.used_percent))
+            .collect::<Vec<_>>();
+        assert_eq!(percents, [("sonnet", 12.0), ("fable", 34.0)]);
+        assert!(mapped.quotas.iter().all(|quota| quota.resets_at.is_some()));
+
+        let legacy = serde_json::json!({"seven_day_sonnet": {"utilization": 25}});
+        let mapped = map_usage(StatusCode::OK, &legacy, &ClaudeOAuth::default()).unwrap();
+        assert_eq!(mapped.quotas[0].id, "sonnet");
+        assert_eq!(mapped.quotas[0].used_percent, 25.0);
     }
 
     #[test]

@@ -1,13 +1,70 @@
 {
-  "five_hour": { "utilization": 42.5, "resets_at": "2026-07-12T10:00:00Z" },
-  "seven_day": { "utilization": 10 },
-  "seven_day_sonnet": { "utilization": 25 },
+  "five_hour": {
+    "utilization": 42.5,
+    "resets_at": "2026-07-12T10:00:00.082314+00:00",
+    "limit_dollars": null,
+    "used_dollars": null,
+    "remaining_dollars": null,
+    "locked_reason": null
+  },
+  "seven_day": {
+    "utilization": 10,
+    "resets_at": "2026-07-15T12:00:00.082334+00:00",
+    "limit_dollars": null,
+    "used_dollars": null,
+    "remaining_dollars": null,
+    "locked_reason": null
+  },
+  "seven_day_opus": null,
+  "seven_day_sonnet": null,
+  "cedar_ember": null,
   "limits": [
     {
+      "kind": "session",
+      "group": "session",
+      "percent": 42.5,
+      "severity": "normal",
+      "resets_at": "2026-07-12T10:00:00.082314+00:00",
+      "scope": null,
+      "is_active": true
+    },
+    {
+      "kind": "weekly_all",
+      "group": "weekly",
+      "percent": 10,
+      "severity": "normal",
+      "resets_at": "2026-07-15T12:00:00.082334+00:00",
+      "scope": null,
+      "is_active": false
+    },
+    {
       "kind": "weekly_scoped",
+      "group": "weekly",
+      "percent": 25,
+      "severity": "normal",
+      "resets_at": "2026-07-15T12:00:00.082334+00:00",
+      "scope": { "model": { "display_name": "Sonnet" } },
+      "is_active": false
+    },
+    {
+      "kind": "weekly_scoped",
+      "group": "weekly",
+      "percent": 33,
+      "severity": "normal",
+      "resets_at": "2026-07-15T12:00:00.082334+00:00",
       "scope": { "model": { "display_name": "Fable" } },
-      "percent": 33
+      "is_active": false
     }
   ],
-  "extra_usage": { "is_enabled": true, "used_credits": 1250, "monthly_limit": 5000 }
+  "extra_usage": {
+    "is_enabled": true,
+    "monthly_limit": 5000,
+    "used_credits": 1250,
+    "utilization": 25,
+    "currency": "USD",
+    "decimal_places": 2,
+    "disabled_reason": null,
+    "user_disabled": false,
+    "spend_limit_reached": false
+  }
 }
