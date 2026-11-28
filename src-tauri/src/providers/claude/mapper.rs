@@ -63,12 +63,21 @@ pub fn map_usage(
     }
     if let Some(extra) = object.get("extra_usage").and_then(Value::as_object) {
         if extra.get("is_enabled").and_then(Value::as_bool) == Some(true) {
-            if let Some(used_cents) = extra.get("used_credits").and_then(number) {
-                let used = used_cents / 100.0;
+            if let Some(used_minor) = extra.get("used_credits").and_then(number) {
+                // Amounts come in minor units; `decimal_places` says how many (2 for cents).
+                let minor_units = 10_f64.powf(
+                    extra
+                        .get("decimal_places")
+                        .and_then(number)
+                        .filter(|places| (0.0..=6.0).contains(places))
+                        .unwrap_or(2.0)
+                        .floor(),
+                );
+                let used = used_minor / minor_units;
                 let limit = extra
                     .get("monthly_limit")
                     .and_then(number)
-                    .map(|v| v / 100.0);
+                    .map(|value| value / minor_units);
                 if limit.is_some_and(|value| value > 0.0) {
                     let limit_value = limit.unwrap_or_default();
                     quotas.push(QuotaWindow {
@@ -297,6 +306,21 @@ mod tests {
             mapped.value_metrics[0].values[0].label.as_deref(),
             Some("spent")
         );
+    }
+
+    #[test]
+    fn extra_usage_amounts_follow_the_reported_decimal_places() {
+        let body = serde_json::json!({
+            "extra_usage": {
+                "is_enabled": true,
+                "used_credits": 1250,
+                "monthly_limit": 5000,
+                "decimal_places": 0
+            }
+        });
+        let mapped = map_usage(StatusCode::OK, &body, &ClaudeOAuth::default()).unwrap();
+        assert_eq!(mapped.quotas[0].used_value, Some(1250.0));
+        assert_eq!(mapped.quotas[0].limit_value, Some(5000.0));
     }
 
     #[test]
