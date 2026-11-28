@@ -10,6 +10,7 @@ OpenQuota tracks Claude subscription limits and local Claude usage history.
 | Weekly                           | Usage remaining in the weekly window                         |
 | Sonnet / Fable                   | Model-specific limits when they are reported for the account |
 | Extra Usage                      | Extra-usage allowance or spending reported by Claude         |
+| Rate Limit Resets                | Available limit resets, which can be used from OpenQuota     |
 | Today / Yesterday / Last 30 Days | Tokens and estimated spend calculated from local usage logs  |
 | Usage Trend                      | Recent local usage over time                                 |
 
@@ -17,6 +18,16 @@ OpenQuota tracks Claude subscription limits and local Claude usage history.
 
 Sign in with Claude Code by running `claude`. OpenQuota reads the credentials maintained by the
 CLI, including `CLAUDE_CONFIG_DIR` when it is set. Claude Code handles credential renewal.
+
+## Rate limit resets
+
+Claude occasionally grants one-off resets that refill your usage limits, also shown as "Reset for
+free" in Claude's usage settings. OpenQuota checks for them at most once an hour per account,
+because Claude limits how often that check can run. Using a reset from OpenQuota spends it
+immediately and can't be undone.
+
+Claude offers resets only to clients it recognizes as a current Claude Code, so OpenQuota
+identifies itself with the Claude Code version the login last ran.
 
 ## Multiple accounts
 
