@@ -319,18 +319,56 @@ fn discover_in(
     }
 }
 
-fn observe_default(home: &Path, config: Option<&str>) -> DefaultAccount {
+/// The Claude Code state file (`.claude.json`) of a login scope, or `None` when the default
+/// login's config dir is ambiguous.
+fn state_path(home: &Path, scope: &ClaudeCredentialScope) -> Option<PathBuf> {
+    match scope {
+        ClaudeCredentialScope::Standard => {
+            default_state_path(home, env_text("CLAUDE_CONFIG_DIR").as_deref()).map(|(_, path)| path)
+        }
+        ClaudeCredentialScope::ConfigDir { path, .. } => Some(path.join(".claude.json")),
+    }
+}
+
+/// The default login's config root and state file, or `None` when `CLAUDE_CONFIG_DIR` lists
+/// several directories.
+fn default_state_path(home: &Path, config: Option<&str>) -> Option<(PathBuf, PathBuf)> {
     let configured = config.map(str::trim).filter(|value| !value.is_empty());
     if configured.is_some_and(|value| value.contains(',')) {
-        return DefaultAccount::Unresolved;
+        return None;
     }
     let root = configured
         .map(|value| expand_home(value, home))
         .unwrap_or_else(|| home.join(".claude"));
-    let identity_path = if canonical(&root) == canonical(&home.join(".claude")) {
+    let state = if canonical(&root) == canonical(&home.join(".claude")) {
         home.join(".claude.json")
     } else {
         root.join(".claude.json")
+    };
+    Some((root, state))
+}
+
+/// The newest Claude Code version this login has run, as Claude Code records it.
+pub(super) fn installed_cli_version(scope: &ClaudeCredentialScope) -> Option<String> {
+    let bytes = fs::read(state_path(&home_directory(), scope)?).ok()?;
+    parse_installed_cli_version(&bytes)
+}
+
+fn parse_installed_cli_version(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VersionFields {
+        last_release_notes_seen: Option<String>,
+    }
+    serde_json::from_slice::<VersionFields>(bytes)
+        .ok()?
+        .last_release_notes_seen
+        .and_then(nonempty)
+}
+
+fn observe_default(home: &Path, config: Option<&str>) -> DefaultAccount {
+    let Some((root, identity_path)) = default_state_path(home, config) else {
+        return DefaultAccount::Unresolved;
     };
     let state = match fs::read(&identity_path) {
         Ok(bytes) => parse_identity(&bytes),
@@ -573,6 +611,17 @@ mod tests {
             br#"{"claudeAiOauth":{"accessToken":"token"}}"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn installed_cli_version_reads_the_last_version_claude_code_ran() {
+        assert_eq!(
+            super::parse_installed_cli_version(br#"{"lastReleaseNotesSeen":" 2.1.332 "}"#)
+                .as_deref(),
+            Some("2.1.332")
+        );
+        assert_eq!(super::parse_installed_cli_version(br#"{}"#), None);
+        assert_eq!(super::parse_installed_cli_version(b"not json"), None);
     }
 
     #[test]

@@ -4,6 +4,10 @@ use serde_json::Value;
 
 use super::{auth::ClaudeOAuthConfig, ClaudeError};
 
+/// The oldest Claude Code version OpenQuota identifies as. Anthropic decides some answers, such as
+/// rate limit reset eligibility, by the client version, and refuses old ones.
+const MIN_CLAUDE_CODE_VERSION: &str = "2.1.332";
+
 #[derive(Clone)]
 pub struct ClaudeClient {
     client: Client,
@@ -27,6 +31,7 @@ impl ClaudeClient {
         &self,
         token: &str,
         config: &ClaudeOAuthConfig,
+        user_agent: &str,
     ) -> Result<(StatusCode, Value, Option<u64>), ClaudeError> {
         let started = std::time::Instant::now();
         let response = self
@@ -35,7 +40,7 @@ impl ClaudeClient {
             .bearer_auth(token.trim())
             .header("Accept", "application/json")
             .header("anthropic-beta", "oauth-2025-04-20")
-            .header("User-Agent", "claude-code/2.1.69")
+            .header("User-Agent", user_agent)
             .send()
             .map_err(|_| {
                 crate::app_warn!("http", "claude usage request failed (transport)");
@@ -62,6 +67,26 @@ impl ClaudeClient {
     }
 }
 
+/// The User-Agent Claude Code sends: the installed version, or the minimum when it is older or
+/// unknown.
+pub fn user_agent(installed_version: Option<&str>) -> String {
+    let version = installed_version
+        .map(str::trim)
+        .filter(|version| {
+            parse_version(version).is_some_and(|installed| {
+                parse_version(MIN_CLAUDE_CODE_VERSION).is_some_and(|minimum| installed > minimum)
+            })
+        })
+        .unwrap_or(MIN_CLAUDE_CODE_VERSION);
+    format!("claude-cli/{version} (external, cli)")
+}
+
+fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = value.split('.').map(|part| part.parse::<u64>().ok());
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
+}
+
 fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<u64> {
     let value = value.trim();
     if let Ok(seconds) = value.parse::<u64>() {
@@ -78,7 +103,7 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
 
-    use super::{parse_retry_after, ClaudeClient};
+    use super::{parse_retry_after, user_agent, ClaudeClient};
     use crate::providers::{
         claude::{auth::ClaudeOAuthConfig, ClaudeError},
         test_http,
@@ -95,7 +120,7 @@ mod tests {
         let base = test_http::serve_once(200, &[("retry-after", "120")], r#"{"plan":"max"}"#);
         let (status, body, retry_after) = ClaudeClient::new()
             .unwrap()
-            .fetch_usage("secret-token", &config(&base))
+            .fetch_usage("secret-token", &config(&base), "test-agent")
             .unwrap();
 
         assert_eq!(status, StatusCode::OK);
@@ -108,7 +133,7 @@ mod tests {
         let malformed = test_http::serve_once(200, &[], "secret-token: not-json");
         let error = ClaudeClient::new()
             .unwrap()
-            .fetch_usage("secret-token", &config(&malformed))
+            .fetch_usage("secret-token", &config(&malformed), "test-agent")
             .unwrap_err();
         assert!(matches!(error, ClaudeError::InvalidResponse));
         assert!(!error.to_string().contains("secret-token"));
@@ -121,10 +146,31 @@ mod tests {
         );
         let error = ClaudeClient::with_timeout(test_http::TIMEOUT_TEST_CLIENT_LIMIT)
             .unwrap()
-            .fetch_usage("secret-token", &config(&timeout))
+            .fetch_usage("secret-token", &config(&timeout), "test-agent")
             .unwrap_err();
         assert!(matches!(error, ClaudeError::ConnectionFailed));
         assert!(!error.to_string().contains("secret-token"));
+    }
+
+    #[test]
+    fn user_agent_uses_the_installed_version_unless_it_is_older_than_the_minimum() {
+        assert_eq!(
+            user_agent(Some(" 2.2.0 ")),
+            "claude-cli/2.2.0 (external, cli)"
+        );
+        assert_eq!(
+            user_agent(Some("2.1.10")),
+            "claude-cli/2.1.332 (external, cli)"
+        );
+        for unusable in [
+            None,
+            Some(""),
+            Some("2.1"),
+            Some("2.1.x"),
+            Some("2.1.400.1"),
+        ] {
+            assert_eq!(user_agent(unusable), "claude-cli/2.1.332 (external, cli)");
+        }
     }
 
     #[test]

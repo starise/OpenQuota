@@ -465,7 +465,9 @@ impl ClaudeProvider {
         }
 
         let token = credential.access_token().ok_or(ClaudeError::NotLoggedIn)?;
-        let (status, body, retry_after) = self.client.fetch_usage(token, config)?;
+        let user_agent =
+            client::user_agent(accounts::installed_cli_version(&self.credential_scope).as_deref());
+        let (status, body, retry_after) = self.client.fetch_usage(token, config, &user_agent)?;
         if auth::credential_generation(&self.credential_scope) != *credential_generation {
             return Err(ClaudeError::CredentialsChanged);
         }
