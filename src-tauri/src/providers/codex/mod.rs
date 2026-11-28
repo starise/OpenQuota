@@ -163,6 +163,7 @@ pub struct CodexProvider {
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
     client: CodexClient,
+    reset_claims: reset_claim::CodexResetClaimService,
 }
 
 impl CodexProvider {
@@ -177,6 +178,7 @@ impl CodexProvider {
             storage,
             pricing,
             client: CodexClient::new()?,
+            reset_claims: reset_claim::CodexResetClaimService::new()?,
         })
     }
 
@@ -343,6 +345,14 @@ impl crate::providers::UsageProvider for CodexProvider {
         CodexProvider::refresh(self).map_err(provider_error)
     }
 
+    fn claim_reset_credit(
+        &self,
+        expires_at: chrono::DateTime<Utc>,
+        redeem_request_id: &str,
+    ) -> Option<crate::providers::reset_claim::ResetClaimOutcome> {
+        Some(self.reset_claims.claim(expires_at, redeem_request_id))
+    }
+
     fn refresh_for_service(
         &self,
     ) -> Result<crate::providers::ProviderRefresh, crate::providers::ProviderError> {
@@ -401,6 +411,7 @@ mod account_tests {
             ),
             client: CodexClient::with_endpoints(&usage, &resets, &resets, Duration::from_secs(2))
                 .unwrap(),
+            reset_claims: super::reset_claim::CodexResetClaimService::new().unwrap(),
         };
 
         let snapshot = provider
@@ -464,6 +475,7 @@ mod account_tests {
             ),
             client: CodexClient::with_endpoints(&usage, &resets, &resets, Duration::from_secs(2))
                 .unwrap(),
+            reset_claims: super::reset_claim::CodexResetClaimService::new().unwrap(),
         };
 
         let identity = super::account_identity_key("login-a");
@@ -506,12 +518,14 @@ mod account_tests {
             storage: storage.clone(),
             pricing: pricing.clone(),
             client: CodexClient::new().unwrap(),
+            reset_claims: super::reset_claim::CodexResetClaimService::new().unwrap(),
         };
         let unresolved = CodexProvider {
             account_identity: None,
             storage,
             pricing,
             client: CodexClient::new().unwrap(),
+            reset_claims: super::reset_claim::CodexResetClaimService::new().unwrap(),
         };
 
         assert_eq!(

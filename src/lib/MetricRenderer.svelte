@@ -67,6 +67,7 @@
   />
 {:else if definition?.source.kind === 'quotaOrValue' && valueMetric}
   <ValueMetric
+    providerId={snapshot.providerId}
     label={definition.label}
     metric={valueMetric}
     {now}
@@ -96,6 +97,7 @@
   <UsageMetric label={definition.label} {period} />
 {:else if definition?.source.kind === 'value'}
   <ValueMetric
+    providerId={snapshot.providerId}
     label={definition.label}
     metric={valueMetric}
     {now}

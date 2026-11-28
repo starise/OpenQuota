@@ -47,11 +47,10 @@ use crate::{
     pacing::NotificationEvaluator,
     pricing::PricingStore,
     providers::{
-        antigravity::AntigravityProvider, claude, codex::reset_claim::CodexResetClaimService,
-        codex::CodexProvider, copilot::CopilotProvider, cursor::CursorProvider,
-        detect_local_credentials, devin::DevinProvider, grok::GrokProvider, kimi::KimiProvider,
-        minimax::MiniMaxProvider, opencode::OpenCodeProvider, openrouter::OpenRouterProvider,
-        zai::ZaiProvider, ProviderRegistry, UsageProvider,
+        antigravity::AntigravityProvider, claude, codex::CodexProvider, copilot::CopilotProvider,
+        cursor::CursorProvider, detect_local_credentials, devin::DevinProvider, grok::GrokProvider,
+        kimi::KimiProvider, minimax::MiniMaxProvider, opencode::OpenCodeProvider,
+        openrouter::OpenRouterProvider, zai::ZaiProvider, ProviderRegistry, UsageProvider,
     },
     storage::Storage,
     window::{
@@ -408,7 +407,6 @@ pub fn run() {
             app.manage(service.clone());
             app.manage(settings.clone());
             app.manage(notifications.clone());
-            app.manage(Arc::new(CodexResetClaimService::new()?));
 
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 if window::apply_panel_surface(&window, settings.get().theme).is_err() {
@@ -491,7 +489,7 @@ pub fn run() {
             commands::provider::delete_provider_api_key,
             commands::usage::refresh_usage,
             commands::usage::refresh_provider_usage,
-            commands::usage::claim_codex_reset_credit,
+            commands::usage::claim_reset_credit,
             commands::settings::get_app_settings,
             commands::settings::save_app_settings,
             commands::settings::reset_customization,

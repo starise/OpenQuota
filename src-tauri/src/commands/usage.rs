@@ -6,37 +6,39 @@ use crate::{
     commands::settings::emit_settings_if_account_changed,
     notifications::finish_refresh,
     pacing::NotificationEvaluator,
-    providers::codex::reset_claim::{CodexResetClaimService, ResetClaimOutcome},
+    providers::{reset_claim::ResetClaimOutcome, ProviderRegistry},
     service::{ProviderService, UsageViewState},
     settings::SettingsService,
 };
 
 #[tauri::command]
-pub async fn claim_codex_reset_credit(
+#[allow(clippy::too_many_arguments)]
+pub async fn claim_reset_credit(
     app: AppHandle,
-    claims: State<'_, Arc<CodexResetClaimService>>,
+    registry: State<'_, Arc<ProviderRegistry>>,
     service: State<'_, Arc<ProviderService>>,
     settings: State<'_, Arc<SettingsService>>,
     notifications: State<'_, Arc<NotificationEvaluator>>,
+    provider_id: String,
     expires_at: chrono::DateTime<chrono::Utc>,
     redeem_request_id: String,
 ) -> Result<ResetClaimOutcome, String> {
-    if !settings
-        .enabled_provider_ids()
-        .iter()
-        .any(|id| id == "codex")
-    {
-        return Err("Codex is not enabled.".to_owned());
+    if !settings.enabled_provider_ids().contains(&provider_id) {
+        return Err("Provider is not enabled.".to_owned());
     }
-    let claims = claims.inner().clone();
-    let outcome =
-        tauri::async_runtime::spawn_blocking(move || claims.claim(expires_at, &redeem_request_id))
-            .await
-            .map_err(|_| "The reset claim could not be completed.".to_owned())?;
+    let runtime = registry
+        .runtime(&provider_id)
+        .ok_or_else(|| "Provider is not available.".to_owned())?;
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        runtime.claim_reset_credit(expires_at, &redeem_request_id)
+    })
+    .await
+    .map_err(|_| "The reset claim could not be completed.".to_owned())?
+    .ok_or_else(|| "That provider has no rate limit resets.".to_owned())?;
 
     if outcome != ResetClaimOutcome::Failed {
         let observed_account_revision = AtomicU64::new(settings.account_revision());
-        service.refresh("codex", true).await;
+        service.refresh(&provider_id, true).await;
         let state = service.state();
         emit_settings_if_account_changed(&app, &settings, &observed_account_revision);
         let _ = app.emit("usage-state", &state);

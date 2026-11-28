@@ -16,6 +16,7 @@ pub mod opencode;
 pub mod openrouter;
 mod pi_usage;
 mod registry;
+pub mod reset_claim;
 #[cfg(test)]
 pub mod test_http;
 pub mod zai;
@@ -142,6 +143,17 @@ pub trait UsageProvider: Send + Sync {
     }
 
     fn api_key_status(&self) -> Option<Result<ApiKeyStatus, ProviderError>> {
+        None
+    }
+
+    /// Spends the rate limit reset that expires at `expires_at`. Providers without resets return
+    /// `None`. `redeem_request_id` stays the same when the user retries one claim, so a provider
+    /// can recognise a retry of a claim that may already have landed.
+    fn claim_reset_credit(
+        &self,
+        _expires_at: chrono::DateTime<chrono::Utc>,
+        _redeem_request_id: &str,
+    ) -> Option<reset_claim::ResetClaimOutcome> {
         None
     }
 

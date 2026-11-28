@@ -7,6 +7,7 @@
   import type { ValueMetric } from './types';
 
   interface Props {
+    providerId: string;
     label: string;
     metric: ValueMetric | null;
     now: number;
@@ -14,7 +15,7 @@
     timeFormat: 'system' | 'twelveHour' | 'twentyFourHour';
   }
 
-  let { label, metric, now, resetDisplay, timeFormat }: Props = $props();
+  let { providerId, label, metric, now, resetDisplay, timeFormat }: Props = $props();
   let detailOpen = $state(false);
   let detailTop = $state(8);
   let showTimer: ReturnType<typeof setTimeout> | undefined;
@@ -164,6 +165,7 @@
 
 {#if detailOpen && metric}
   <ResetCreditsDetail
+    {providerId}
     title={label}
     count={Math.max(0, Math.floor(metric.values[0]?.number ?? 0))}
     expiries={metric.expiriesAt}

@@ -12,6 +12,7 @@ describe('ValueMetric', () => {
   afterEach(cleanup);
   it('renders combined credit values with an exact tooltip for large balances', () => {
     render(ValueMetric, {
+      providerId: 'codex',
       label: 'Extra Usage',
       metric: {
         id: 'credits',
@@ -35,6 +36,7 @@ describe('ValueMetric', () => {
 
   it('marks only value rows that contain an estimated value', () => {
     render(ValueMetric, {
+      providerId: 'codex',
       label: 'Extra Usage',
       metric: {
         id: 'credits',
@@ -58,6 +60,7 @@ describe('ValueMetric', () => {
 
   it('opens a sorted reset-expiry timeline and distinguishes count-only fallback', async () => {
     const { rerender } = render(ValueMetric, {
+      providerId: 'codex',
       label: 'Rate Limit Resets',
       metric: {
         id: 'rateLimitResets',
@@ -96,6 +99,7 @@ describe('ValueMetric', () => {
   it('requires confirmation and claims one explicitly selected reset credit', async () => {
     mocks.invoke.mockResolvedValue('success');
     render(ValueMetric, {
+      providerId: 'codex',
       label: 'Rate Limit Resets',
       metric: {
         id: 'rateLimitResets',
@@ -121,7 +125,8 @@ describe('ValueMetric', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Use reset' }));
 
     await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith('claim_codex_reset_credit', {
+      expect(mocks.invoke).toHaveBeenCalledWith('claim_reset_credit', {
+        providerId: 'codex',
         expiresAt: '2026-02-20T19:00:00Z',
         redeemRequestId: expect.any(String),
       }),
@@ -133,6 +138,7 @@ describe('ValueMetric', () => {
     vi.useFakeTimers();
     try {
       render(ValueMetric, {
+        providerId: 'codex',
         label: 'Rate Limit Resets',
         metric: {
           id: 'rateLimitResets',
@@ -167,6 +173,7 @@ describe('ValueMetric', () => {
     vi.useFakeTimers();
     try {
       render(ValueMetric, {
+        providerId: 'codex',
         label: 'Rate Limit Resets',
         metric: {
           id: 'rateLimitResets',

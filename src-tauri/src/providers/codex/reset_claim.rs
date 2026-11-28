@@ -2,19 +2,10 @@ use std::{collections::HashMap, sync::Mutex};
 
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
-use serde::Serialize;
 use serde_json::Value;
 
 use super::{auth::CodexAuthState, client::CodexClient};
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ResetClaimOutcome {
-    Success,
-    NothingToReset,
-    NoCredit,
-    Failed,
-}
+use crate::providers::reset_claim::ResetClaimOutcome;
 
 pub struct CodexResetClaimService {
     client: CodexClient,

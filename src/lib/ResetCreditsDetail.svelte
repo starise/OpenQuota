@@ -1,11 +1,12 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
-  import { claimCodexResetCredit } from './backend';
+  import { claimResetCredit } from './backend';
   import { formatReset } from './pacing';
   import type { ResetClaimOutcome } from './types';
 
   interface Props {
+    providerId: string;
     title: string;
     count: number;
     expiries: string[];
@@ -17,8 +18,18 @@
     onDismiss: () => void;
   }
 
-  let { title, count, expiries, now, timeFormat, top, onEnter, onLeave, onDismiss }: Props =
-    $props();
+  let {
+    providerId,
+    title,
+    count,
+    expiries,
+    now,
+    timeFormat,
+    top,
+    onEnter,
+    onLeave,
+    onDismiss,
+  }: Props = $props();
   let confirmingExpiry = $state<string | null>(null);
   let pendingExpiry = $state<string | null>(null);
   let result = $state<{ expiry: string; outcome: ResetClaimOutcome } | null>(null);
@@ -110,7 +121,7 @@
     pendingExpiry = expiry;
     let outcome: ResetClaimOutcome;
     try {
-      outcome = await claimCodexResetCredit(expiry, requestId);
+      outcome = await claimResetCredit(providerId, expiry, requestId);
     } catch {
       outcome = 'failed';
     }
