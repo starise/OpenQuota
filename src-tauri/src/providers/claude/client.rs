@@ -53,6 +53,52 @@ impl ClaudeClient {
         .map(|(status, body, _)| (status, body))
     }
 
+    /// Reads the signed-in account and its organization.
+    pub fn fetch_profile(
+        &self,
+        token: &str,
+        config: &ClaudeOAuthConfig,
+        user_agent: &str,
+    ) -> Result<(StatusCode, Value), ClaudeError> {
+        self.get_json(&config.profile_url(), token, user_agent, "profile")
+            .map(|(status, body, _)| (status, body))
+    }
+
+    /// Spends one reset of `grant_id`. Anthropic answers a retry with the same `request_id` as
+    /// `already_used` instead of spending a second reset.
+    pub fn claim_reset(
+        &self,
+        token: &str,
+        config: &ClaudeOAuthConfig,
+        user_agent: &str,
+        organization_uuid: &str,
+        grant_id: &str,
+        request_id: &str,
+    ) -> Result<(StatusCode, Value), ClaudeError> {
+        let response = self
+            .client
+            .post(config.reset_claim_url(organization_uuid))
+            .timeout(std::time::Duration::from_secs(25))
+            .bearer_auth(token.trim())
+            .header("Accept", "application/json")
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .header("User-Agent", user_agent)
+            .json(&serde_json::json!({
+                "program": "cedar_ember",
+                "grant_id": grant_id,
+                "request_id": request_id,
+            }))
+            .send()
+            .map_err(|_| {
+                crate::app_warn!("http", "claude reset claim request failed (transport)");
+                ClaudeError::ConnectionFailed
+            })?;
+        let status = response.status();
+        crate::app_debug!("http", "claude reset claim HTTP {}", status.as_u16());
+        let body = response.json().unwrap_or(Value::Null);
+        Ok((status, body))
+    }
+
     fn get_json(
         &self,
         url: &str,

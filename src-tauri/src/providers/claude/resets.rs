@@ -3,9 +3,13 @@
 //! `cedar_ember=1`.
 
 use chrono::{DateTime, Utc};
+use reqwest::StatusCode;
 use serde_json::Value;
 
-use crate::models::{MetricValue, MetricValueKind, ValueMetric};
+use crate::{
+    models::{MetricValue, MetricValueKind, ValueMetric},
+    providers::reset_claim::ResetClaimOutcome,
+};
 
 use super::mapper::reset_date;
 
@@ -69,6 +73,30 @@ impl ResetGrantStatus {
         })
     }
 
+    /// The grant holding the reset that expires at `expiry`, as the reset row listed it.
+    pub fn grant_for_expiry(
+        &self,
+        expiry: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<&ResetGrant> {
+        self.available_grants(now).find(|grant| {
+            grant.ends_at.is_some_and(|ends_at| {
+                ends_at
+                    .signed_duration_since(expiry)
+                    .num_milliseconds()
+                    .abs()
+                    < 1_000
+            })
+        })
+    }
+
+    /// Records a claim Anthropic accepted, so the row drops the spent reset before the next read.
+    pub fn record_claim(&mut self, grant_id: &str, resets_left: Option<u64>) {
+        if let Some(grant) = self.grants.iter_mut().find(|grant| grant.id == grant_id) {
+            grant.resets_left = resets_left.unwrap_or_else(|| grant.resets_left.saturating_sub(1));
+        }
+    }
+
     pub fn metric(&self, now: DateTime<Utc>) -> ValueMetric {
         let mut count = 0;
         let mut expiries_at = Vec::new();
@@ -93,12 +121,63 @@ impl ResetGrantStatus {
     }
 }
 
+/// Grant ids seen so far look like `full-reset-2611`.
+pub fn is_valid_grant_id(value: &str) -> bool {
+    (1..=40).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
+}
+
+pub fn is_valid_request_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
+
+/// The organization a profile answer names, when it is a well-formed UUID safe to put in a URL.
+pub fn organization_uuid(profile: &Value) -> Option<&str> {
+    let uuid = profile.pointer("/organization/uuid")?.as_str()?;
+    (uuid.len() == 36
+        && uuid
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
+    .then_some(uuid)
+}
+
+/// The resets the grant has left after a claim, when Anthropic says.
+pub fn claimed_resets_left(body: &Value) -> Option<u64> {
+    body.get("resets_left")?.as_u64()
+}
+
+pub fn outcome_from_claim(status: StatusCode, body: &Value) -> ResetClaimOutcome {
+    if !status.is_success() {
+        return ResetClaimOutcome::Failed;
+    }
+    let code = match body.get("result").and_then(Value::as_str) {
+        Some("unavailable") => body.get("reason").and_then(Value::as_str),
+        result => result,
+    };
+    match code {
+        Some("reset" | "already_used") => ResetClaimOutcome::Success,
+        Some("not_limited") => ResetClaimOutcome::NothingToReset,
+        Some("ineligible" | "no_grant" | "unknown_grant") => ResetClaimOutcome::NoCredit,
+        _ => ResetClaimOutcome::Failed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
+    use reqwest::StatusCode;
     use serde_json::json;
 
-    use super::ResetGrantStatus;
+    use super::{
+        is_valid_grant_id, is_valid_request_id, organization_uuid, outcome_from_claim,
+        ResetGrantStatus,
+    };
+    use crate::providers::reset_claim::ResetClaimOutcome;
 
     fn grant(id: &str, resets_left: u64, ends_at: &str) -> serde_json::Value {
         json!({
@@ -168,5 +247,87 @@ mod tests {
         ] {
             assert_eq!(ResetGrantStatus::parse(Some(&malformed)), None);
         }
+    }
+
+    #[test]
+    fn finds_the_grant_by_the_expiry_the_row_listed() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 29, 0, 0, 0).unwrap();
+        let block = json!({
+            "eligible": true,
+            "grants": [
+                grant("spent", 0, "2026-12-10T22:00:00Z"),
+                grant("chosen", 1, "2026-12-10T22:00:00.400Z"),
+                grant("later", 1, "2026-12-20T22:00:00Z")
+            ]
+        });
+        let mut status = ResetGrantStatus::parse(Some(&block)).unwrap();
+        let expiry = Utc.with_ymd_and_hms(2026, 12, 10, 22, 0, 0).unwrap();
+
+        assert_eq!(
+            status
+                .grant_for_expiry(expiry, now)
+                .map(|grant| grant.id.as_str()),
+            Some("chosen")
+        );
+        status.record_claim("chosen", None);
+        assert_eq!(status.grant_for_expiry(expiry, now), None);
+        assert_eq!(status.metric(now).values[0].number, 1.0);
+    }
+
+    #[test]
+    fn maps_claim_answers_to_outcomes() {
+        let cases = [
+            (
+                json!({"result": "reset", "resets_left": 0}),
+                ResetClaimOutcome::Success,
+            ),
+            (
+                json!({"result": "already_used"}),
+                ResetClaimOutcome::Success,
+            ),
+            (
+                json!({"result": "not_limited"}),
+                ResetClaimOutcome::NothingToReset,
+            ),
+            (json!({"result": "no_grant"}), ResetClaimOutcome::NoCredit),
+            (
+                json!({"result": "unavailable", "reason": "unknown_grant"}),
+                ResetClaimOutcome::NoCredit,
+            ),
+            (
+                json!({"result": "unavailable", "reason": "cooldown"}),
+                ResetClaimOutcome::Failed,
+            ),
+            (
+                json!({"result": "something_new"}),
+                ResetClaimOutcome::Failed,
+            ),
+        ];
+        for (body, outcome) in cases {
+            assert_eq!(outcome_from_claim(StatusCode::OK, &body), outcome, "{body}");
+        }
+        assert_eq!(
+            outcome_from_claim(StatusCode::FORBIDDEN, &json!({"result": "reset"})),
+            ResetClaimOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn only_well_formed_ids_reach_a_claim() {
+        assert!(is_valid_grant_id("full-reset-2611"));
+        assert!(!is_valid_grant_id("../reset"));
+        assert!(!is_valid_grant_id(""));
+        assert!(is_valid_request_id("6f1c2a5e-4b7d-4a3e-9f0a-1c2b3d4e5f60"));
+        assert!(!is_valid_request_id("id with spaces"));
+        assert_eq!(
+            organization_uuid(
+                &json!({"organization": {"uuid": "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"}})
+            ),
+            Some("0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9")
+        );
+        assert_eq!(
+            organization_uuid(&json!({"organization": {"uuid": "../../admin"}})),
+            None
+        );
     }
 }

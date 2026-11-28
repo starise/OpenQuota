@@ -181,6 +181,17 @@ impl ClaudeOAuthConfig {
     pub fn reset_grants_url(&self) -> String {
         format!("{}?cedar_ember=1&skip_spend=1", self.usage_url())
     }
+
+    pub fn profile_url(&self) -> String {
+        format!("{}/api/oauth/profile", self.api_base)
+    }
+
+    pub fn reset_claim_url(&self, organization_uuid: &str) -> String {
+        format!(
+            "{}/api/organizations/{organization_uuid}/reset_rate_limits",
+            self.api_base
+        )
+    }
 }
 
 pub(super) fn has_local_credentials(scope: &ClaudeCredentialScope) -> bool {

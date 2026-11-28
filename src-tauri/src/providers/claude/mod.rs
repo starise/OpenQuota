@@ -144,7 +144,7 @@ use self::{
     mapper::map_usage,
     resets::ResetGrantStatus,
 };
-use crate::providers::log_usage::scan_or_cached_usage;
+use crate::providers::{log_usage::scan_or_cached_usage, reset_claim::ResetClaimOutcome};
 
 #[derive(Debug, Error)]
 pub enum ClaudeError {
@@ -603,6 +603,117 @@ impl ClaudeProvider {
         snapshot
     }
 
+    fn claim_reset(
+        &self,
+        config: &auth::ClaudeOAuthConfig,
+        expiry: chrono::DateTime<Utc>,
+        request_id: &str,
+    ) -> ResetClaimOutcome {
+        if !resets::is_valid_request_id(request_id)
+            || self.ensure_account_identity_current().is_err()
+        {
+            return ResetClaimOutcome::Failed;
+        }
+        let now = Utc::now();
+        let user_agent =
+            client::user_agent(accounts::installed_cli_version(&self.credential_scope).as_deref());
+        let candidates = load_candidates(&self.credential_scope);
+        for credential in candidates
+            .iter()
+            .filter(|credential| credential.has_profile_scope())
+        {
+            let Some(token) = credential.access_token() else {
+                continue;
+            };
+            self.activate_live_usage_cache(credential.fingerprint());
+            let Some(grants) = self.reset_grants(token, config, &user_agent, now) else {
+                crate::app_warn!("provider:claude", "reset claim has no reset grants answer");
+                return ResetClaimOutcome::Failed;
+            };
+            let Some(grant) = grants.grant_for_expiry(expiry, now) else {
+                self.forget_cached_reset_grants(now);
+                return ResetClaimOutcome::NoCredit;
+            };
+            if !resets::is_valid_grant_id(&grant.id) {
+                crate::app_error!(
+                    "provider:claude",
+                    "reset claim refused a malformed grant id"
+                );
+                return ResetClaimOutcome::Failed;
+            }
+            let profile = match self.client.fetch_profile(token, config, &user_agent) {
+                Ok((StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _)) => continue,
+                Ok((status, body)) if status.is_success() => body,
+                Ok((status, _)) => {
+                    crate::app_warn!(
+                        "provider:claude",
+                        "reset claim profile request returned HTTP {}",
+                        status.as_u16()
+                    );
+                    return ResetClaimOutcome::Failed;
+                }
+                Err(_) => return ResetClaimOutcome::Failed,
+            };
+            let Some(organization) = resets::organization_uuid(&profile) else {
+                crate::app_warn!("provider:claude", "reset claim profile has no organization");
+                return ResetClaimOutcome::Failed;
+            };
+            let (status, body) = match self.client.claim_reset(
+                token,
+                config,
+                &user_agent,
+                organization,
+                &grant.id,
+                request_id,
+            ) {
+                Ok((StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _)) => continue,
+                Ok(answer) => answer,
+                Err(_) => return ResetClaimOutcome::Failed,
+            };
+            let outcome = resets::outcome_from_claim(status, &body);
+            if outcome == ResetClaimOutcome::Failed {
+                crate::app_warn!(
+                    "provider:claude",
+                    "reset claim was not applied (HTTP {}, result {})",
+                    status.as_u16(),
+                    body.get("result")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("none")
+                );
+            } else {
+                crate::app_info!("provider:claude", "reset claim answered {outcome:?}");
+            }
+            match outcome {
+                ResetClaimOutcome::Success => {
+                    if let Some(status) = self
+                        .reset_grants
+                        .lock()
+                        .ok()
+                        .as_mut()
+                        .and_then(|cache| cache.status.as_mut())
+                    {
+                        status.record_claim(&grant.id, resets::claimed_resets_left(&body));
+                    }
+                }
+                ResetClaimOutcome::NoCredit => self.forget_cached_reset_grants(now),
+                ResetClaimOutcome::NothingToReset | ResetClaimOutcome::Failed => {}
+            }
+            return outcome;
+        }
+        crate::app_warn!("provider:claude", "reset claim has no usable credentials");
+        ResetClaimOutcome::Failed
+    }
+
+    /// Makes the next refresh read the reset grants again when the list a claim relied on came from
+    /// an earlier read. A list read for this claim is as fresh as another read would be.
+    fn forget_cached_reset_grants(&self, now: chrono::DateTime<Utc>) {
+        if let Ok(mut cache) = self.reset_grants.lock() {
+            if cache.asked_at.is_some_and(|asked_at| asked_at < now) {
+                cache.asked_at = None;
+            }
+        }
+    }
+
     fn activate_live_usage_cache(&self, fingerprint: [u8; 32]) {
         let changed = self
             .cached_credential_fingerprint
@@ -691,6 +802,18 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         self.account_identity.as_deref()
     }
 
+    fn claim_reset_credit(
+        &self,
+        expires_at: chrono::DateTime<Utc>,
+        redeem_request_id: &str,
+    ) -> Option<ResetClaimOutcome> {
+        let outcome = match oauth_config() {
+            Ok(config) => self.claim_reset(&config, expires_at, redeem_request_id.trim()),
+            Err(_) => ResetClaimOutcome::Failed,
+        };
+        Some(outcome)
+    }
+
     fn refresh(&self) -> Result<ProviderSnapshot, crate::providers::ProviderError> {
         self.refresh_inner().map_err(|error| {
             use crate::models::ProviderErrorKind as Kind;
@@ -736,10 +859,11 @@ mod tests {
 
     use super::{
         accounts::{self, ClaudeAccount, ClaudeAccountDiscovery},
+        auth::load_candidates,
         auth::{ClaudeCredentialScope, ClaudeOAuthConfig},
         client::ClaudeClient,
         definition, definition_for, rate_limit_notice, runtime_configs, ClaudeError,
-        ClaudeProvider, ClaudeRuntimeConfig,
+        ClaudeProvider, ClaudeRuntimeConfig, ResetClaimOutcome, ResetGrantStatus, ResetGrantsCache,
     };
 
     fn credential_json(access: &str, refresh: &str, plan: &str) -> String {
@@ -1121,5 +1245,72 @@ mod tests {
         assert!(requests
             .iter()
             .all(|request| request.contains("user-agent: claude-cli/9.9.9 (external, cli)\r\n")));
+    }
+    #[test]
+    fn a_claim_spends_the_listed_grant_for_the_profile_organization() {
+        let directory = tempdir().unwrap();
+        let provider = scoped_provider(directory.path());
+        let grants = r#"{"cedar_ember":{"eligible":true,"grants":[{"id":"full-reset-2611","resets_left":1,"ends_at":"2099-02-01T00:00:00Z"}]}}"#;
+        let profile = r#"{"account":{"uuid":"a"},"organization":{"uuid":"0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"}}"#;
+        let claimed = r#"{"result":"reset","resets_left":0}"#;
+        let (base, server) = serve_json(vec![grants.into(), profile.into(), claimed.into()]);
+        let expiry = chrono::DateTime::parse_from_rfc3339("2099-02-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+
+        let outcome = provider.claim_reset(&ClaudeOAuthConfig::new(&base), expiry, "request-1");
+
+        assert_eq!(outcome, ResetClaimOutcome::Success);
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("get /api/oauth/usage?cedar_ember=1&skip_spend=1 "));
+        assert!(requests[1].starts_with("get /api/oauth/profile "));
+        assert!(requests[2].starts_with(
+            "post /api/organizations/0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9/reset_rate_limits "
+        ));
+        assert!(requests[2].ends_with(
+            r#"{"grant_id":"full-reset-2611","program":"cedar_ember","request_id":"request-1"}"#
+        ));
+        let cache = provider.reset_grants.lock().unwrap();
+        assert_eq!(cache.status.as_ref().unwrap().grants[0].resets_left, 0);
+    }
+
+    #[test]
+    fn a_claim_for_an_expiry_with_no_grant_spends_nothing() {
+        let directory = tempdir().unwrap();
+        let provider = scoped_provider(directory.path());
+        let grants = r#"{"cedar_ember":{"eligible":true,"grants":[]}}"#;
+        let (base, server) = serve_json(vec![grants.into()]);
+
+        let outcome = provider.claim_reset(&ClaudeOAuthConfig::new(&base), Utc::now(), "request-1");
+
+        assert_eq!(outcome, ResetClaimOutcome::NoCredit);
+        assert_eq!(server.join().unwrap().len(), 1);
+        // The list was read for this claim, so the refresh behind it does not read it again.
+        assert!(provider.reset_grants.lock().unwrap().asked_at.is_some());
+    }
+
+    #[test]
+    fn a_claim_against_an_earlier_grant_list_reads_it_again_on_the_next_refresh() {
+        let directory = tempdir().unwrap();
+        let provider = scoped_provider(directory.path());
+        let credential = load_candidates(&provider.credential_scope).remove(0);
+        provider.activate_live_usage_cache(credential.fingerprint());
+        *provider.reset_grants.lock().unwrap() = ResetGrantsCache {
+            asked_at: Some(Utc::now() - Duration::minutes(10)),
+            status: Some(ResetGrantStatus {
+                eligible: true,
+                grants: Vec::new(),
+            }),
+        };
+
+        // No request is made: the address refuses connections.
+        let outcome = provider.claim_reset(
+            &ClaudeOAuthConfig::new("http://127.0.0.1:9"),
+            Utc::now(),
+            "request-1",
+        );
+
+        assert_eq!(outcome, ResetClaimOutcome::NoCredit);
+        assert_eq!(provider.reset_grants.lock().unwrap().asked_at, None);
     }
 }
