@@ -1,4 +1,8 @@
+# Store text files with LF and check them out with LF on every platform.
 * text=auto eol=lf
+# Windows command scripts need CRLF to run reliably.
+*.bat text eol=crlf
+*.cmd text eol=crlf
 
 *.png binary
 *.ico binary
