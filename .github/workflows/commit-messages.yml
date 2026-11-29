@@ -1,0 +1,62 @@
+name: Commit messages
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  commit-messages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: cocogitto
+          monorepo: false
+      - name: Validate commits
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+          MISE_EXEC_AUTO_INSTALL: 'false'
+        run: |
+          case "${BASE_SHA:?Missing base}" in
+            *[!0]*) ;;
+            *) echo 'The push created the branch: no earlier commit to compare.'; exit 0 ;;
+          esac
+          git rev-parse --verify "$BASE_SHA^{commit}" >/dev/null
+          git rev-parse --verify "${HEAD_SHA:?Missing head}^{commit}" >/dev/null
+          # Cocogitto 7.0.0 needs a Git signature even when verifying stdin.
+          git config --local user.name 'Repo Setup CI'
+          git config --local user.email 'repo-setup-ci@example.invalid'
+          mise exec cocogitto -- python3 - <<'PY'
+          import os
+          import subprocess
+
+          base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
+          commits = subprocess.check_output(
+              ["git", "rev-list", "--no-merges", f"{base}..{head}"], text=True
+          )
+          for commit in commits.split():
+              message = subprocess.check_output(
+                  ["git", "show", "-s", "--no-show-signature", "--encoding=UTF-8",
+                   "--format=%B", commit, "--"], encoding="utf-8"
+              )
+              # Cocogitto merges cog.toml ignore flags with the CLI flags.
+              subject = "\n".join(
+                  line for line in message.split("\n") if not line.lstrip().startswith("#")
+              ).lstrip()
+              if subject.startswith(("Merge ", "Pull request", "fixup!", "squash!", "amend!")):
+                  raise SystemExit(f"{commit}: merge or autosquash message in an ordinary commit")
+              result = subprocess.run(["cog", "verify", "--file", "-"],
+                                      input=message, encoding="utf-8")
+              if result.returncode:
+                  raise SystemExit(result.returncode)
+          PY
