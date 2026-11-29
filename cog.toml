@@ -1,0 +1,13 @@
+[git_hooks.commit-msg]
+script = '''
+#!/bin/sh
+set -eu
+if git rev-parse --quiet --verify MERGE_HEAD >/dev/null; then
+    exit 0
+fi
+if ! command -v mise >/dev/null 2>&1; then
+    printf '%s\n' "Mise is required on the Git client's PATH. Run repo-setup for local bootstrap." >&2
+    exit 1
+fi
+MISE_EXEC_AUTO_INSTALL=false exec mise exec cocogitto -- cog verify --ignore-fixup-commits --file "$1"
+'''
