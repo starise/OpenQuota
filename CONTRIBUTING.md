@@ -50,5 +50,37 @@ pnpm verify
 - Keep platform-specific behavior working on Windows, macOS, and Linux where applicable.
 - Do not include unrelated formatting, generated build output, credentials, or local configuration.
 
+## Commit messages
+
+Commit history is validated from the adoption baseline
+`bce858c9` onward; earlier commits predate the policy.
+
+- Keep each commit to one logical change. Use Conventional Commits with a
+  lowercase type: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`,
+  `refactor`, `revert`, `style`, or `test`. Use a scope when it helps,
+  reusing the scopes already in the history.
+- Write an English imperative subject, normally starting lowercase and ending
+  without a period. Aim for 50 characters after the prefix and cap the
+  complete header at 72. Add a body when it adds context and wrap it at 72
+  characters, keeping URLs and inseparable identifiers intact.
+- A change is breaking when users must change how they call, configure, or
+  depend on the project, for example by removing or renaming a public
+  option. Mark it with `!` before the colon, a
+  `BREAKING CHANGE: <description>` footer, or both. Separate the footer from
+  preceding content with a blank line. `BREAKING-CHANGE:` is equivalent.
+  Prefer both markers when the footer explains impact or migration.
+
+## Branches
+
+Name branches `<type>/<short-description>` in lowercase kebab-case, using
+the commit types above, for example `fix/hook-path-detection`. Before a
+branch is integrated, fold its `fixup!`, `squash!`, and `amend!` commits into
+their targets with an autosquash rebase.
+
+Title a pull request with a commit header that summarizes the branch, using
+the type of its most significant change and `!` when any change is breaking.
+The title becomes the merge commit title. Give a local merge the same kind
+of header with `git merge --no-ff -m`.
+
 By contributing, you agree that your contribution is licensed under the repository's
 [MIT License](LICENSE).
