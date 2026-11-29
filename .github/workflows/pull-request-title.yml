@@ -1,0 +1,34 @@
+name: Pull request title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  pull-request-title:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: cocogitto
+          monorepo: false
+      - name: Validate the squash commit title
+        shell: bash
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          MISE_EXEC_AUTO_INSTALL: 'false'
+        run: |
+          # Cocogitto 7.0.0 needs a Git signature even when verifying stdin.
+          git config --local user.name 'Repo Setup CI'
+          git config --local user.email 'repo-setup-ci@example.invalid'
+          case "$TITLE" in
+            'Merge '* | 'fixup!'* | 'squash!'* | 'amend!'*)
+              echo 'The title is a merge or autosquash message.' >&2; exit 1 ;;
+          esac
+          printf '%s\n' "${TITLE:?Missing title}" | mise exec cocogitto -- cog verify --file -
