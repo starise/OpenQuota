@@ -1,7 +1,6 @@
 name: Commit messages
 
 on:
-  pull_request:
   push:
     branches: [main]
 
@@ -23,8 +22,8 @@ jobs:
       - name: Validate commits
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.after }}
           MISE_EXEC_AUTO_INSTALL: 'false'
         run: |
           case "${BASE_SHA:?Missing base}" in

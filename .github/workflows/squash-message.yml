@@ -1,4 +1,4 @@
-name: Pull request title
+name: Squash message
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  pull-request-title:
+  squash-message:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -18,17 +18,23 @@ jobs:
         with:
           install_args: cocogitto
           monorepo: false
-      - name: Validate the squash commit title
+      - name: Validate the squash message
         shell: bash
         env:
           TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
           MISE_EXEC_AUTO_INSTALL: 'false'
         run: |
           # Cocogitto 7.0.0 needs a Git signature even when verifying stdin.
           git config --local user.name 'Repo Setup CI'
           git config --local user.email 'repo-setup-ci@example.invalid'
+          # Cocogitto drops `#` lines and can ignore merge and autosquash messages.
           case "$TITLE" in
-            'Merge '* | 'fixup!'* | 'squash!'* | 'amend!'*)
-              echo 'The title is a merge or autosquash message.' >&2; exit 1 ;;
+            [!a-z]* | 'fixup!'* | 'squash!'* | 'amend!'*)
+              echo 'The title must start with a lowercase commit type.' >&2; exit 1 ;;
           esac
-          printf '%s\n' "${TITLE:?Missing title}" | mise exec cocogitto -- cog verify --file -
+          # The title and description become the squash commit message.
+          {
+            printf '%s\n' "${TITLE:?Missing title}"
+            if [ -n "$BODY" ]; then printf '\n%s\n' "$BODY"; fi
+          } | tr -d '\r' | mise exec cocogitto -- cog verify --file -
