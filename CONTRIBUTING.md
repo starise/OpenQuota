@@ -50,5 +50,41 @@ pnpm verify
 - Keep platform-specific behavior working on Windows, macOS, and Linux where applicable.
 - Do not include unrelated formatting, generated build output, credentials, or local configuration.
 
+## Commit messages
+
+Commit history is validated from the adoption baseline
+`bce858c9` onward; earlier commits predate the policy.
+
+- Keep each commit to one logical change. Use Conventional Commits with a
+  lowercase type: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`,
+  `refactor`, `revert`, `style`, or `test`. Use a scope when it helps,
+  reusing the scopes already in the history.
+- Write an English imperative subject, normally starting lowercase and ending
+  without a period. Aim for 50 characters after the prefix and cap the
+  complete header at 72. Add a body when it adds context and wrap it at 72
+  characters, keeping URLs and inseparable identifiers intact.
+- A change is breaking when users must change how they call, configure, or
+  depend on the project, for example by removing or renaming a public
+  option. Mark it with `!` before the colon, a
+  `BREAKING CHANGE: <description>` footer, or both. Separate the footer from
+  preceding content with a blank line. `BREAKING-CHANGE:` is equivalent.
+  Prefer both markers when the footer explains impact or migration.
+
+## Branches and pull requests
+
+Name branches `<type>/<short-description>` in lowercase kebab-case, using
+the commit types above, for example `fix/hook-path-detection`. Start each
+branch from the up-to-date default branch.
+
+Keep each pull request to one focused change. Independent pull requests
+proceed in parallel. A dependent one starts after the one it needs lands.
+
+Squash-merge pull requests. Title each with a commit header that summarizes
+the branch, using the type of its most significant change and `!` when any
+change is breaking. The title becomes the header of the commit that lands,
+so leave room within the cap for a suffix such as ` (#123)`. The description
+becomes its body. When integrating locally, run `git merge --squash` and
+commit with the same message.
+
 By contributing, you agree that your contribution is licensed under the repository's
 [MIT License](LICENSE).

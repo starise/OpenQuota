@@ -17,13 +17,6 @@ Before design or implementation, read [the domain documentation guide](docs/agen
 Run `pnpm test:e2e` when changing browser interactions such as keyboard navigation, focus, or drag and drop.
 If Chromium is missing, install it with `pnpm exec playwright install --only-shell chromium`.
 
-## Commit policy
+## Commit workflow
 
-All commits MUST use the Conventional Commits specs with these additional rules:
-
-- Follow the 50/72 rule:
-  - Subject: maximum 50 characters, excluding the scope and its parentheses.
-  - Body (if present): maximum 72 characters per line.
-- Each commit MUST represent a single logical change.
-- Do NOT mix unrelated changes in the same commit.
-- Commit messages MUST accurately describe the actual changes.
+When creating branches or drafting and creating commits, follow [the contribution policy](CONTRIBUTING.md) and use the `repo-commit` skill when available.

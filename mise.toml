@@ -1,6 +1,8 @@
 [tools]
 node = "26"
 rust = { version = "stable", components = ["clippy", "rustfmt"] }
+cocogitto = "7.0.0"
+python = "3.14"
 
 [settings]
 idiomatic_version_file_enable_tools = ["pnpm"]
