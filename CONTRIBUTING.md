@@ -70,17 +70,21 @@ Commit history is validated from the adoption baseline
   preceding content with a blank line. `BREAKING-CHANGE:` is equivalent.
   Prefer both markers when the footer explains impact or migration.
 
-## Branches
+## Branches and pull requests
 
 Name branches `<type>/<short-description>` in lowercase kebab-case, using
-the commit types above, for example `fix/hook-path-detection`. Before a
-branch is integrated, fold its `fixup!`, `squash!`, and `amend!` commits into
-their targets with an autosquash rebase.
+the commit types above, for example `fix/hook-path-detection`. Start each
+branch from the up-to-date default branch.
 
-Title a pull request with a commit header that summarizes the branch, using
-the type of its most significant change and `!` when any change is breaking.
-The title becomes the merge commit title. Give a local merge the same kind
-of header with `git merge --no-ff -m`.
+Keep each pull request to one focused change. Independent pull requests
+proceed in parallel. A dependent one starts after the one it needs lands.
+
+Squash-merge pull requests. Title each with a commit header that summarizes
+the branch, using the type of its most significant change and `!` when any
+change is breaking. The title becomes the header of the commit that lands,
+so leave room within the cap for a suffix such as ` (#123)`. The description
+becomes its body. When integrating locally, run `git merge --squash` and
+commit with the same message.
 
 By contributing, you agree that your contribution is licensed under the repository's
 [MIT License](LICENSE).
