@@ -136,6 +136,7 @@ export const providerCatalog: ProviderCatalog = {
       metrics: [
         quota('antigravity.geminiPro', 'Session', 'geminiPro', true),
         quota('antigravity.geminiWeekly', 'Weekly', 'geminiWeekly'),
+        quota('antigravity.argonWeekly', 'Gemini 4 Weekly', 'argonWeekly'),
         quota('antigravity.claude', 'Claude', 'claude', true),
         quota('antigravity.claudeWeekly', 'Claude Weekly', 'claudeWeekly'),
         trend('antigravity.trend'),

@@ -4,12 +4,13 @@ OpenQuota tracks the shared Gemini and Claude quota pools reported by Antigravit
 
 ## What it tracks
 
-| Metric        | Meaning                                             |
-| ------------- | --------------------------------------------------- |
-| Session       | Shared Gemini pool in the rolling 5-hour window     |
-| Weekly        | Shared Gemini pool in the weekly window             |
-| Claude        | Shared non-Gemini pool in the rolling 5-hour window |
-| Claude Weekly | Shared non-Gemini pool in the weekly window         |
+| Metric          | Meaning                                             |
+| --------------- | --------------------------------------------------- |
+| Session         | Shared Gemini pool in the rolling 5-hour window     |
+| Weekly          | Shared Gemini pool in the weekly window             |
+| Gemini 4 Weekly | Separate Gemini 4 Argon limit in the weekly window  |
+| Claude          | Shared non-Gemini pool in the rolling 5-hour window |
+| Claude Weekly   | Shared non-Gemini pool in the weekly window         |
 
 Only the pools available to the signed-in account are shown.
 

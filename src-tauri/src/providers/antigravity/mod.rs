@@ -66,6 +66,16 @@ pub(crate) fn definition() -> ProviderDefinition {
                 "W",
             ),
             MetricDefinition::quota(
+                "antigravity.argonWeekly",
+                "Gemini 4 Weekly",
+                "argonWeekly",
+                false,
+                true,
+                MetricSection::OnDemand,
+                false,
+                "G4",
+            ),
+            MetricDefinition::quota(
                 "antigravity.claude",
                 "Claude",
                 "claude",
