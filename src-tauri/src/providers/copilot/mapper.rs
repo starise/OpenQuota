@@ -262,6 +262,7 @@ fn seat_credits_metric(snapshots: Option<&serde_json::Map<String, Value>>) -> Op
             estimated: false,
         }],
         expiries_at: Vec::new(),
+        resets: Vec::new(),
     })
 }
 
