@@ -14,6 +14,13 @@ pub struct MiniMaxMappedUsage {
     pub quotas: Vec<QuotaWindow>,
 }
 
+/// Application code MiniMax returns with HTTP 200 for a rejected API key.
+const INVALID_KEY_CODE: i64 = 1004;
+
+fn api_error_code(body: &Value) -> Option<i64> {
+    number(body.get("base_resp")?.get("status_code")).map(|code| code as i64)
+}
+
 /// Returns the API-level error message when `base_resp.status_code` is non-zero.
 pub fn api_error_message(body: &Value) -> Option<String> {
     let code = number(body.get("base_resp")?.get("status_code"))?;
@@ -31,6 +38,9 @@ pub fn api_error_message(body: &Value) -> Option<String> {
 }
 
 pub fn map_usage(body: &Value) -> Result<MiniMaxMappedUsage, MiniMaxError> {
+    if api_error_code(body) == Some(INVALID_KEY_CODE) {
+        return Err(MiniMaxError::InvalidKey);
+    }
     if let Some(message) = api_error_message(body) {
         let normalized = message.to_ascii_lowercase();
         if normalized.contains("no token plan") {
@@ -363,6 +373,14 @@ mod tests {
             .unwrap();
         assert_eq!(weekly.label, "Weekly");
         assert_eq!(weekly.used_percent, 60.0);
+    }
+
+    #[test]
+    fn invalid_key_code_is_reported_as_such() {
+        assert!(matches!(
+            map_usage(&json!({"base_resp":{"status_code":1004,"status_msg":"login fail"}})),
+            Err(MiniMaxError::InvalidKey)
+        ));
     }
 
     #[test]
