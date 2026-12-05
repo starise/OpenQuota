@@ -72,9 +72,17 @@ impl CursorAuthState {
             .is_none_or(|expires| expires - now <= Duration::minutes(REFRESH_BUFFER_MINUTES))
     }
 
-    pub fn save_access_token(&mut self, access_token: String) -> Result<(), CursorError> {
+    /// Saves a refreshed access token, and the refresh token when Cursor rotated it,
+    /// to the source the session came from. The agent CLI file is never written.
+    pub fn save_tokens(
+        &mut self,
+        access_token: String,
+        refresh_token: Option<String>,
+    ) -> Result<(), CursorError> {
         match &self.source {
-            CursorAuthSource::Sqlite(path) => self.save_sqlite_access_token(path, &access_token),
+            CursorAuthSource::Sqlite(path) => {
+                self.save_sqlite_tokens(path, &access_token, refresh_token.as_deref())
+            }
             CursorAuthSource::Keychain { account } => {
                 // shortcut: separate keychain reads and writes, use a conditional write if available.
                 if read_keychain_value(ACCESS_TOKEN_SERVICE, account)? != self.access_token
@@ -83,15 +91,32 @@ impl CursorAuthState {
                     return Err(CursorError::AuthWrite);
                 }
                 write_generic_password(ACCESS_TOKEN_SERVICE, account, access_token.as_bytes())
-                    .map_err(|_| CursorError::AuthWrite)
+                    .map_err(|_| CursorError::AuthWrite)?;
+                if let Some(refresh_token) = &refresh_token {
+                    write_generic_password(
+                        REFRESH_TOKEN_SERVICE,
+                        account,
+                        refresh_token.as_bytes(),
+                    )
+                    .map_err(|_| CursorError::AuthWrite)?;
+                }
+                Ok(())
             }
             CursorAuthSource::CliFile => return Err(CursorError::AuthWrite),
         }?;
         self.access_token = Some(access_token);
+        if refresh_token.is_some() {
+            self.refresh_token = refresh_token;
+        }
         Ok(())
     }
 
-    fn save_sqlite_access_token(&self, path: &Path, access_token: &str) -> Result<(), CursorError> {
+    fn save_sqlite_tokens(
+        &self,
+        path: &Path,
+        access_token: &str,
+        refresh_token: Option<&str>,
+    ) -> Result<(), CursorError> {
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|_| CursorError::AuthWrite)?;
         let transaction = connection
@@ -104,12 +129,16 @@ impl CursorAuthState {
         if current_access != self.access_token || current_refresh != self.refresh_token {
             return Err(CursorError::AuthWrite);
         }
-        transaction
-            .execute(
-                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
-                (ACCESS_TOKEN_KEY, access_token),
-            )
-            .map_err(|_| CursorError::AuthWrite)?;
+        let updates = std::iter::once((ACCESS_TOKEN_KEY, access_token))
+            .chain(refresh_token.map(|token| (REFRESH_TOKEN_KEY, token)));
+        for (key, value) in updates {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
+                    (key, value),
+                )
+                .map_err(|_| CursorError::AuthWrite)?;
+        }
         transaction.commit().map_err(|_| CursorError::AuthWrite)
     }
 }
@@ -378,8 +407,8 @@ mod tests {
             .unwrap();
         let (mut auth, _) = load_sqlite_auth(&path).unwrap();
         let mut old_session = auth.clone();
-        auth.save_access_token("new'quoted".into()).unwrap();
-        assert!(old_session.save_access_token("outdated".into()).is_err());
+        auth.save_tokens("new'quoted".into(), None).unwrap();
+        assert!(old_session.save_tokens("outdated".into(), None).is_err());
         assert_eq!(
             read_state_value(&connection, ACCESS_TOKEN_KEY)
                 .unwrap()

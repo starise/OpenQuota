@@ -292,18 +292,27 @@ impl CursorProvider {
         if should_logout(Some(&body)) {
             return Err(CursorError::SessionExpired);
         }
-        let access_token = body
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned);
-        if let Some(access_token) = access_token {
-            if auth.save_access_token(access_token.clone()).is_err() {
+        let token = |key: &str| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+        };
+        let rotated_refresh = token("refresh_token")
+            .filter(|token| auth.refresh_token.as_deref().map(str::trim) != Some(token.as_str()));
+        if let Some(access_token) = token("access_token") {
+            if auth
+                .save_tokens(access_token.clone(), rotated_refresh.clone())
+                .is_err()
+            {
                 auth.access_token = Some(access_token.clone());
+                if rotated_refresh.is_some() {
+                    auth.refresh_token = rotated_refresh;
+                }
                 crate::app_error!(
                     "auth:cursor",
-                    "failed to persist rotated access token; using it for this session only"
+                    "failed to persist rotated Cursor tokens; using them for this session only"
                 );
             }
             crate::app_info!("auth:cursor", "token refresh succeeded");
@@ -667,6 +676,163 @@ mod tests {
             }
         });
         (base, requests)
+    }
+
+    fn token_server(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        thread::spawn(move || {
+            for body in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or_default();
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, rest)| {
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        rest.len() >= length
+                    });
+                    if read == 0 || complete {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let request_body = text.split_once("\r\n\r\n").map(|(_, rest)| rest);
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(request_body.unwrap_or_default().to_owned());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (base, bodies)
+    }
+
+    fn sqlite_state(path: &std::path::Path, access: &str, refresh: &str) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO ItemTable (key, value) VALUES
+                 ('cursorAuth/accessToken', ?1), ('cursorAuth/refreshToken', ?2)",
+                [access, refresh],
+            )
+            .unwrap();
+    }
+
+    fn stored(path: &std::path::Path, key: &str) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT value FROM ItemTable WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn rotated_refresh_token_is_saved_with_the_access_token_and_used_next() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("state.vscdb");
+        let old_access = jwt("google-oauth2|user_abc123");
+        sqlite_state(&database, &old_access, "refresh-one");
+        let first_access = jwt("google-oauth2|first");
+        let second_access = jwt("google-oauth2|second");
+        let (base, bodies) = token_server(vec![
+            serde_json::json!({"access_token": first_access, "refresh_token": "refresh-two"})
+                .to_string(),
+            serde_json::json!({"access_token": second_access}).to_string(),
+        ]);
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
+        let provider = CursorProvider {
+            pricing,
+            client: CursorClient::with_endpoints(Endpoints {
+                refresh: format!("{base}/token"),
+                ..Endpoints::default()
+            })
+            .unwrap(),
+        };
+        let mut auth = CursorAuthState {
+            access_token: Some(old_access),
+            refresh_token: Some("refresh-one".into()),
+            source: CursorAuthSource::Sqlite(database.clone()),
+        };
+
+        provider.refresh_access_token(&mut auth).unwrap();
+
+        assert_eq!(stored(&database, "cursorAuth/accessToken"), first_access);
+        assert_eq!(stored(&database, "cursorAuth/refreshToken"), "refresh-two");
+        assert_eq!(auth.refresh_token.as_deref(), Some("refresh-two"));
+
+        provider.refresh_access_token(&mut auth).unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        let sent = |index: usize| {
+            serde_json::from_str::<serde_json::Value>(&bodies[index]).unwrap()["refresh_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(sent(0), "refresh-one");
+        assert_eq!(sent(1), "refresh-two");
+        assert_eq!(stored(&database, "cursorAuth/accessToken"), second_access);
+        assert_eq!(stored(&database, "cursorAuth/refreshToken"), "refresh-two");
+    }
+
+    #[test]
+    fn rotated_refresh_token_is_kept_in_memory_when_the_source_cannot_be_written() {
+        let directory = tempdir().unwrap();
+        let (base, bodies) = token_server(vec![
+            serde_json::json!({"access_token": jwt("google-oauth2|first"), "refresh_token": "refresh-two"})
+                .to_string(),
+            serde_json::json!({"access_token": jwt("google-oauth2|second")}).to_string(),
+        ]);
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
+        let provider = CursorProvider {
+            pricing,
+            client: CursorClient::with_endpoints(Endpoints {
+                refresh: format!("{base}/token"),
+                ..Endpoints::default()
+            })
+            .unwrap(),
+        };
+        let mut auth = CursorAuthState {
+            access_token: Some(jwt("google-oauth2|old")),
+            refresh_token: Some("refresh-one".into()),
+            // A directory cannot be opened as a SQLite database, forcing persistence to fail.
+            source: CursorAuthSource::Sqlite(directory.path().to_path_buf()),
+        };
+
+        provider.refresh_access_token(&mut auth).unwrap();
+        provider.refresh_access_token(&mut auth).unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies[1].contains("\"refresh-two\""));
     }
 
     #[test]
