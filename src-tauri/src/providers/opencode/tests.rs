@@ -485,6 +485,222 @@ fn data_only_message_schema_is_supported_and_orphans_are_ignored_when_sessions_e
     assert!(scan(vec![orphan_path]).usage.daily.is_empty());
 }
 
+// Mirrors the v2 tables in OpenCode's packages/core/src/session/sql.ts.
+fn create_v2_tables(connection: &Connection) {
+    connection
+        .execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY);
+             CREATE TABLE session_message (
+                 id TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 type TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 time_created INTEGER NOT NULL,
+                 time_updated INTEGER NOT NULL,
+                 data TEXT NOT NULL
+             );
+             CREATE TABLE session_part (
+                 message_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL,
+                 type TEXT NOT NULL,
+                 call_id TEXT,
+                 time_created INTEGER NOT NULL,
+                 time_updated INTEGER NOT NULL,
+                 data TEXT NOT NULL,
+                 PRIMARY KEY (message_id, ordinal)
+             );",
+        )
+        .unwrap();
+}
+
+fn insert_v2_message(
+    connection: &Connection,
+    session_id: &str,
+    message_id: &str,
+    kind: &str,
+    time_created: i64,
+    data: &str,
+) {
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO session_v2 (id) VALUES (?1)",
+            [session_id],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES (?1, ?2, ?3,
+                 (SELECT COUNT(*) FROM session_message WHERE session_id = ?2), ?4, ?4, ?5)",
+            params![message_id, session_id, kind, time_created, data],
+        )
+        .unwrap();
+}
+
+fn v2_message(provider: &str, model: &str, cost: f64, input: u64, output: u64) -> String {
+    serde_json::json!({
+        "agent": "build",
+        "model": {"id": model, "providerID": provider, "variant": "default"},
+        "content": [],
+        "finish": "stop",
+        "cost": cost,
+        "tokens": {
+            "input": input,
+            "output": output,
+            "reasoning": 0,
+            "cache": {"read": 0, "write": 0}
+        },
+        "time": {"created": timestamp(), "completed": timestamp()}
+    })
+    .to_string()
+}
+
+#[test]
+fn v2_only_database_reads_assistant_and_compaction_usage() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = Connection::open(&path).unwrap();
+    create_v2_tables(&connection);
+    insert_v2_message(
+        &connection,
+        "ses_1",
+        "msg_user",
+        "user",
+        timestamp(),
+        r#"{"text":"hello","time":{"created":0}}"#,
+    );
+    insert_v2_message(
+        &connection,
+        "ses_1",
+        "msg_assistant",
+        "assistant",
+        timestamp(),
+        &v2_message("opencode-go", "priced-model", 1.5, 100, 50),
+    );
+    connection
+        .execute(
+            "INSERT INTO session_part
+                 (message_id, session_id, ordinal, type, time_created, time_updated, data)
+             VALUES ('msg_assistant', 'ses_1', 0, 'text', ?1, ?1, '{\"type\":\"text\",\"text\":\"hi\"}')",
+            [timestamp()],
+        )
+        .unwrap();
+    insert_v2_message(
+        &connection,
+        "ses_1",
+        "msg_compaction",
+        "compaction",
+        timestamp(),
+        &serde_json::json!({
+            "status": "completed",
+            "reason": "auto",
+            "summary": "summary",
+            "model": {"id": "priced-model", "providerID": "opencode"},
+            "cost": 0.5,
+            "tokens": {"input": 40, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+            "time": {"created": timestamp()}
+        })
+        .to_string(),
+    );
+    insert_v2_message(
+        &connection,
+        "ses_1",
+        "msg_other_provider",
+        "assistant",
+        timestamp(),
+        &v2_message("anthropic", "priced-model", 9.0, 900, 0),
+    );
+    connection
+        .execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+             VALUES ('msg_orphan', 'ses_missing', 'assistant', 0, ?1, ?1, ?2)",
+            params![
+                timestamp(),
+                v2_message("opencode", "priced-model", 7.0, 700, 0)
+            ],
+        )
+        .unwrap();
+    drop(connection);
+
+    assert!(has_hosted_usage(&path).unwrap());
+    let today = scan(vec![path]).usage.today.unwrap();
+    assert_eq!(today.tokens, 200);
+    assert_eq!(today.estimated_cost_usd, Some(2.0));
+    assert!(!today.cost_estimated);
+}
+
+#[test]
+fn migrated_database_prefers_v2_rows_without_double_counting() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("opencode.db");
+    let connection = create_database(&path, true);
+    create_v2_tables(&connection);
+    // Imported session: OpenCode keeps the legacy message ID in session_message.
+    insert_message(
+        &connection,
+        "ses_imported",
+        "msg_imported",
+        timestamp(),
+        &exact_message("opencode-go", "priced-model", 1.0, 100, 0),
+    );
+    insert_v2_message(
+        &connection,
+        "ses_imported",
+        "msg_imported",
+        "assistant",
+        timestamp(),
+        &v2_message("opencode-go", "priced-model", 2.0, 200, 0),
+    );
+    // The import drops compaction summaries, so their legacy cost still counts.
+    insert_message(
+        &connection,
+        "ses_imported",
+        "msg_summary",
+        timestamp(),
+        &exact_message("opencode-go", "priced-model", 0.25, 25, 0),
+    );
+    // Written by OpenCode after the migration.
+    insert_v2_message(
+        &connection,
+        "ses_imported",
+        "msg_new",
+        "assistant",
+        timestamp(),
+        &v2_message("opencode", "priced-model", 4.0, 400, 0),
+    );
+    // Not imported yet.
+    insert_message(
+        &connection,
+        "ses_pending",
+        "msg_pending",
+        timestamp(),
+        &exact_message("opencode", "priced-model", 3.0, 300, 0),
+    );
+
+    let today = scan(vec![path.clone()]).usage.today.unwrap();
+    assert_eq!(today.tokens, 925);
+    assert_eq!(today.estimated_cost_usd, Some(9.25));
+
+    // After a completed migration, sessions missing from v2 were deleted there.
+    connection
+        .execute_batch(
+            "CREATE TABLE kv (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 time_created INTEGER NOT NULL,
+                 time_updated INTEGER NOT NULL
+             );
+             INSERT INTO kv VALUES ('migration.v1-v2', '{\"phase\":\"completed\"}', 0, 0);",
+        )
+        .unwrap();
+    drop(connection);
+
+    let today = scan(vec![path]).usage.today.unwrap();
+    assert_eq!(today.tokens, 625);
+    assert_eq!(today.estimated_cost_usd, Some(6.25));
+}
+
 #[test]
 fn corrupt_missing_and_schema_drift_databases_do_not_blank_a_usable_source() {
     let directory = tempdir().unwrap();
