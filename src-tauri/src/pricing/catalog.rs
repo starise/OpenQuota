@@ -12,7 +12,7 @@ impl PricingCatalog {
     pub fn find_exact(&self, model: &str) -> Option<(&str, ModelRates)> {
         self.entries
             .get_key_value(model)
-            .map(|(key, rates)| (key.as_str(), *rates))
+            .map(|(key, rates)| (key.as_str(), rates.clone()))
     }
 
     pub fn find_fuzzy(&self, model: &str) -> Option<(&str, ModelRates)> {
@@ -20,7 +20,7 @@ impl PricingCatalog {
         self.entries
             .iter()
             .filter(|(key, _)| key_matches(key, model, &normalized_model))
-            .map(|(key, rates)| (key.as_str(), *rates))
+            .map(|(key, rates)| (key.as_str(), rates.clone()))
             .min_by(|(left, _), (right, _)| {
                 right.len().cmp(&left.len()).then_with(|| left.cmp(right))
             })
