@@ -237,6 +237,12 @@ impl OpenCodeProvider {
                 );
                 (None, Vec::new())
             }
+            Err(error) if scan.usage.last_30_days.is_some() => {
+                warnings.push(format!(
+                    "{error} Local usage is still shown while OpenCode Go quota data is unavailable."
+                ));
+                (None, Vec::new())
+            }
             Err(error) => return Err(error),
         };
         Ok(snapshot(plan, quotas, scan.usage, warnings, now))
