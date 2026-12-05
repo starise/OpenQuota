@@ -56,12 +56,17 @@ pub fn delete_generic_password(service: &str, account: &str) -> Result<(), Strin
 
 #[cfg(target_os = "windows")]
 pub fn read_generic_password(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+    read_windows_credential(&format!("{service}:{account}"))
+}
+
+/// Reads a generic credential by its exact Windows target name.
+#[cfg(target_os = "windows")]
+pub fn read_windows_credential(target: &str) -> Result<Option<Vec<u8>>, String> {
     use std::{ptr, slice};
     use windows_sys::Win32::Security::Credentials::{
         CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
     };
 
-    let target = format!("{service}:{account}");
     let wide = target.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut credential: *mut CREDENTIALW = ptr::null_mut();
     let found = unsafe { CredReadW(wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) };
