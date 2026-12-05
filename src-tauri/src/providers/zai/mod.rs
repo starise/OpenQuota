@@ -391,12 +391,7 @@ mod tests {
         assert_eq!(error.kind(), ProviderErrorKind::Network);
         assert!(!error.to_string().contains("super-secret-key"));
 
-        let delayed = test_http::serve_once_after(
-            test_http::TIMEOUT_TEST_RESPONSE_DELAY,
-            200,
-            &[],
-            include_str!("fixtures/quota.json"),
-        );
+        let delayed = test_http::serve_silent();
         let subscription_url = test_http::serve_once(200, &[], "{}");
         let timeout = ZaiProvider::with_dependencies(
             auth(Some("another-secret")),

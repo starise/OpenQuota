@@ -350,12 +350,7 @@ mod tests {
             RefreshOutcome::AuthFailed
         ));
 
-        let timeout = test_http::serve_once_after(
-            test_http::TIMEOUT_TEST_RESPONSE_DELAY,
-            200,
-            &[],
-            r#"{"access_token":"fresh-token"}"#,
-        );
+        let timeout = test_http::serve_silent();
         let timeout_client = AntigravityClient::with_endpoints(
             vec![timeout.clone()],
             format!("{timeout}/token"),

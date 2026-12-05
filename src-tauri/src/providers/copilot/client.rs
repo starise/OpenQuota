@@ -247,8 +247,7 @@ mod tests {
         assert!(matches!(error, CopilotError::ConnectionFailed));
         assert!(!error.to_string().contains("super-secret-token"));
 
-        let delayed =
-            test_http::serve_once_after(test_http::TIMEOUT_TEST_RESPONSE_DELAY, 200, &[], "{}");
+        let delayed = test_http::serve_silent();
         let client = CopilotClient::for_test(
             &delayed,
             &delayed,

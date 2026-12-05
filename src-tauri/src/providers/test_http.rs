@@ -6,18 +6,32 @@ use std::{
 };
 
 pub const TIMEOUT_TEST_CLIENT_LIMIT: Duration = Duration::from_millis(100);
-pub const TIMEOUT_TEST_RESPONSE_DELAY: Duration = Duration::from_secs(1);
 
-pub fn serve_once(status: u16, headers: &[(&str, &str)], body: &str) -> String {
-    serve_once_after(Duration::ZERO, status, headers, body)
+const SILENT_SERVER_LIFETIME: Duration = Duration::from_secs(30);
+
+/// Accepts one connection and never answers. The client timeout always
+/// fires first; the server thread ends when the client drops the socket,
+/// or after `SILENT_SERVER_LIFETIME` at the latest.
+pub fn serve_silent() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("mock HTTP listener should bind");
+    let address = listener
+        .local_addr()
+        .expect("mock listener should have an address");
+
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(SILENT_SERVER_LIFETIME));
+        let mut buffer = [0_u8; 4096];
+        // Read and discard until the peer closes (Ok(0)) or the lifetime ends.
+        while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+    });
+
+    format!("http://{address}")
 }
 
-pub fn serve_once_after(
-    delay: Duration,
-    status: u16,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> String {
+pub fn serve_once(status: u16, headers: &[(&str, &str)], body: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("mock HTTP listener should bind");
     let address = listener
         .local_addr()
@@ -34,7 +48,6 @@ pub fn serve_once_after(
         };
         let mut request = [0_u8; 4096];
         let _ = stream.read(&mut request);
-        thread::sleep(delay);
         let reason = match status {
             200 => "OK",
             400 => "Bad Request",
