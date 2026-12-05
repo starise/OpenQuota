@@ -502,3 +502,17 @@ fn header(request: &str, expected_name: &str) -> Option<String> {
             .then(|| value.trim().to_owned())
     })
 }
+
+#[test]
+fn profile_directory_follows_grok_home_override_or_default() {
+    use std::path::Path;
+
+    assert_eq!(
+        super::grok_home(Path::new("/users/me"), None),
+        Path::new("/users/me/.grok")
+    );
+    assert_eq!(
+        super::grok_home(Path::new("/ignored"), Some("/custom/grok")),
+        Path::new("/custom/grok")
+    );
+}

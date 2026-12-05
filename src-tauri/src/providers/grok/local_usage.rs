@@ -31,14 +31,9 @@ pub struct GrokLogUsageScanner {
 impl GrokLogUsageScanner {
     pub fn new() -> Self {
         Self {
-            path: log_path(
-                &home_directory(),
-                std::env::var("GROK_HOME")
-                    .ok()
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty())
-                    .as_deref(),
-            ),
+            path: super::resolved_grok_home()
+                .join("logs")
+                .join("unified.jsonl"),
         }
     }
 
@@ -104,21 +99,6 @@ fn scan_path(
     .ok_or(GrokError::LocalUsage)?;
     storage.prune_log_events("grok", &HashSet::from([path.to_path_buf()]))?;
     Ok(aggregate(events, now, pricing))
-}
-
-fn log_path(home: &Path, configured_home: Option<&str>) -> PathBuf {
-    configured_home
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".grok"))
-        .join("logs")
-        .join("unified.jsonl")
-}
-
-fn home_directory() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default()
 }
 
 fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
@@ -214,9 +194,7 @@ fn aggregate(events: Vec<TokenEvent>, now: DateTime<Utc>, pricing: &ModelPricing
         if date < since {
             continue;
         }
-        let Some(model) = event.model.as_deref() else {
-            continue;
-        };
+        let model = event.model.as_deref().unwrap_or_default();
         let tokens = TokenBreakdown {
             input: event.prompt.saturating_sub(event.cached_prompt),
             cache_read: event.cached_prompt,
@@ -227,9 +205,14 @@ fn aggregate(events: Vec<TokenEvent>, now: DateTime<Utc>, pricing: &ModelPricing
             .prompt
             .saturating_add(event.completion)
             .saturating_add(event.reasoning);
-        if let Some(cost) = pricing.estimated_cost_dollars(model, tokens, true) {
+        let cost = (!model.is_empty())
+            .then(|| pricing.estimated_cost_dollars(model, tokens, true))
+            .flatten();
+        if let Some(cost) = cost {
             accumulator.add(date, total, cost, model);
         } else if total > 0 {
+            // Without a priced model the tokens stay as unattributed usage and the period
+            // reports partial spend.
             accumulator.add_unpriced(date, total, model);
         }
     }
@@ -255,12 +238,12 @@ fn finite_number(value: &Value) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::fs;
 
     use chrono::{TimeZone, Utc};
     use tempfile::tempdir;
 
-    use super::{aggregate, log_path, parse_jsonl, GrokLogUsageScanner};
+    use super::{aggregate, parse_jsonl, GrokLogUsageScanner};
     use crate::{pricing::test_bundled_pricing, providers::grok::GrokError, storage::Storage};
 
     fn now() -> chrono::DateTime<Utc> {
@@ -296,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn unpriced_models_keep_tokens_and_unattributed_rows_drop() {
+    fn unpriced_and_unattributed_events_keep_tokens_and_mark_partial_spend() {
         let content = r#"{"ts":"2026-06-18T08:00:00Z","pid":1,"msg":"model changed","ctx":{"model":"grok-unknown-model"}}
 {"ts":"2026-06-18T09:00:00Z","pid":1,"msg":"shell.turn.inference_done","ctx":{"prompt_tokens":1000000}}
 {"ts":"2026-06-18T10:00:00Z","pid":2,"msg":"shell.turn.inference_done","ctx":{"prompt_tokens":1000000}}
@@ -304,9 +287,14 @@ mod tests {
 {"ts":"2026-06-18T12:00:00Z","pid":3,"msg":"shell.turn.inference_done","ctx":{"prompt_tokens":500000}}"#;
         let history = aggregate(parse_jsonl(content), now(), &test_bundled_pricing());
 
-        assert_eq!(history.today.as_ref().unwrap().tokens, 1_500_000);
-        assert_eq!(history.unknown_models, ["grok-unknown-model"]);
-        assert!(!history.today.unwrap().estimate_complete);
+        let today = history.today.as_ref().unwrap();
+        assert_eq!(today.tokens, 2_500_000);
+        assert!(today.estimated_cost_usd.is_some());
+        assert_eq!(
+            history.unknown_models,
+            ["Unattributed", "grok-unknown-model"]
+        );
+        assert!(!today.estimate_complete);
     }
 
     #[test]
@@ -317,18 +305,6 @@ mod tests {
         let history = aggregate(parse_jsonl(content), now(), &test_bundled_pricing());
         assert!(history.today.is_none());
         assert!(history.daily.is_empty());
-    }
-
-    #[test]
-    fn path_uses_override_or_cross_platform_home() {
-        assert_eq!(
-            log_path(Path::new("/users/me"), None),
-            Path::new("/users/me/.grok/logs/unified.jsonl")
-        );
-        assert_eq!(
-            log_path(Path::new("/ignored"), Some("/custom/grok")),
-            Path::new("/custom/grok/logs/unified.jsonl")
-        );
     }
 
     #[test]

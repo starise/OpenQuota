@@ -1,0 +1,10 @@
+{
+  "config": {
+    "creditUsagePercent": 40.0,
+    "onDemandCap": {
+      "val": 0
+    },
+    "billingPeriodStart": "2026-06-30T21:36:52.140114+00:00",
+    "billingPeriodEnd": "2026-07-07T21:36:52.140114+00:00"
+  }
+}
