@@ -19,7 +19,7 @@ use super::{
     log_usage::{load_or_parse_log, parse_log_timestamp, LogCacheError},
 };
 
-const LOG_CACHE_SCHEMA_VERSION: u8 = 1;
+const LOG_CACHE_SCHEMA_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct PiUsageEvent {
@@ -152,26 +152,60 @@ fn discover_files(directory: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Reads every entry pi bills: assistant messages, `usage` entries, and the usage attached to
+/// `compaction` and `branch_summary` entries. The latter two carry no provider or model, so they
+/// are attributed to the model most recently active in the session (a model change or an
+/// assistant message), as pi itself resolves it.
 fn parse_jsonl(content: &str) -> Vec<PiUsageEvent> {
+    let mut active_model: Option<(String, String)> = None;
     content
         .lines()
-        .filter(|line| line.contains("\"usage\""))
-        .filter_map(parse_line)
+        .filter(|line| line.contains("\"usage\"") || line.contains("\"model_change\""))
+        .filter_map(|line| parse_line(line, &mut active_model))
         .collect()
 }
 
-fn parse_line(line: &str) -> Option<PiUsageEvent> {
+fn parse_line(line: &str, active_model: &mut Option<(String, String)>) -> Option<PiUsageEvent> {
     let object = serde_json::from_str::<Value>(line).ok()?;
-    if object.get("type").and_then(Value::as_str) != Some("message") {
+    let entry_type = object.get("type").and_then(Value::as_str)?;
+    if entry_type == "model_change" {
+        *active_model = text_pair(object.get("provider"), object.get("modelId"));
         return None;
     }
+    let (provider, model, usage) = match entry_type {
+        "message" => {
+            let message = object.get("message")?.as_object()?;
+            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                return None;
+            }
+            *active_model = text_pair(message.get("provider"), message.get("model"));
+            (
+                message.get("provider")?.as_str()?.to_owned(),
+                message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                message.get("usage")?.as_object()?,
+            )
+        }
+        "usage" => (
+            object.get("provider")?.as_str()?.to_owned(),
+            object
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            object.get("usage")?.as_object()?,
+        ),
+        "compaction" | "branch_summary" => {
+            let (provider, model) = active_model.clone()?;
+            (provider, model, object.get("usage")?.as_object()?)
+        }
+        _ => return None,
+    };
     let timestamp = parse_log_timestamp(object.get("timestamp")?.as_str()?)?;
-    let message = object.get("message")?.as_object()?;
-    if message.get("role").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    let card_id = mapped_card(message.get("provider")?.as_str()?)?;
-    let usage = message.get("usage")?.as_object()?;
+    let card_id = mapped_card(&provider)?;
     let cache_write = unsigned_number(usage.get("cacheWrite")).unwrap_or_default();
     let cache_write_1h = unsigned_number(usage.get("cacheWrite1h")).unwrap_or_default();
     let carried_cost = usage
@@ -183,12 +217,7 @@ fn parse_line(line: &str) -> Option<PiUsageEvent> {
         id: object.get("id").and_then(Value::as_str).map(str::to_owned),
         timestamp,
         card_id: card_id.to_owned(),
-        model: message
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned(),
+        model: model.trim().to_owned(),
         carried_cost,
         tokens: PiTokenBreakdown {
             input: unsigned_number(usage.get("input")).unwrap_or_default(),
@@ -199,6 +228,16 @@ fn parse_line(line: &str) -> Option<PiUsageEvent> {
         },
         reported_total_tokens: unsigned_number(usage.get("totalTokens")).unwrap_or_default(),
     })
+}
+
+fn text_pair(first: Option<&Value>, second: Option<&Value>) -> Option<(String, String)> {
+    Some((
+        first?.as_str()?.to_owned(),
+        second
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    ))
 }
 
 fn mapped_card(provider: &str) -> Option<&'static str> {
@@ -314,7 +353,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        aggregate_into, deduplicate, mapped_card, parse_line, scan_directory_into,
+        aggregate_into, deduplicate, mapped_card, parse_jsonl, parse_line, scan_directory_into,
         sessions_directory,
     };
     use crate::{
@@ -351,6 +390,10 @@ mod tests {
         .to_string()
     }
 
+    fn parse_line_alone(line: &str) -> Option<super::PiUsageEvent> {
+        parse_line(line, &mut None)
+    }
+
     fn pricing() -> ModelPricing {
         ModelPricing::new(
             PricingSupplement::default(),
@@ -381,7 +424,7 @@ mod tests {
 
     #[test]
     fn parser_maps_cards_splits_cache_and_accepts_numeric_strings() {
-        let event = parse_line(&line("one", "anthropic", "claude-model", "\"0.5\"")).unwrap();
+        let event = parse_line_alone(&line("one", "anthropic", "claude-model", "\"0.5\"")).unwrap();
         assert_eq!(event.card_id, "claude");
         assert_eq!(event.carried_cost, Some(0.5));
         assert_eq!(event.tokens.cache_write_5m, 18);
@@ -393,17 +436,17 @@ mod tests {
 
     #[test]
     fn parser_rejects_unmapped_and_non_assistant_messages() {
-        assert!(parse_line(&line("one", "nvidia-nim", "model", "1")).is_none());
+        assert!(parse_line_alone(&line("one", "nvidia-nim", "model", "1")).is_none());
         let user = r#"{"type":"message","timestamp":"2026-07-12T10:00:00Z","message":{"role":"user","provider":"anthropic","usage":{}}}"#;
-        assert!(parse_line(user).is_none());
+        assert!(parse_line_alone(user).is_none());
     }
 
     #[test]
     fn carried_cost_is_exact_zero_cost_is_priced_and_unknowns_are_reported() {
         let events = vec![
-            parse_line(&line("exact", "anthropic", "unknown-exact", "0.5")).unwrap(),
-            parse_line(&line("priced", "anthropic", "priced-model", "0")).unwrap(),
-            parse_line(&line("unknown", "anthropic", "missing-model", "0")).unwrap(),
+            parse_line_alone(&line("exact", "anthropic", "unknown-exact", "0.5")).unwrap(),
+            parse_line_alone(&line("priced", "anthropic", "priced-model", "0")).unwrap(),
+            parse_line_alone(&line("unknown", "anthropic", "missing-model", "0")).unwrap(),
         ];
         let mut accumulator = DailyUsageAccumulator::default();
         assert!(aggregate_into(
@@ -422,9 +465,81 @@ mod tests {
         assert_eq!(period.unknown_models, ["missing-model"]);
     }
 
+    const CACHE_WARM: &str = r#"{"type":"usage","id":"f6g7h8i9","parentId":"e5f6g7h8","timestamp":"2026-07-12T10:08:00.000Z","kind":"cache_warm","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":0,"output":0,"cacheRead":50000,"cacheWrite":0,"totalTokens":50000,"cost":{"input":0,"output":0,"cacheRead":0.015,"cacheWrite":0,"total":0.015}}}"#;
+
+    #[test]
+    fn usage_entries_are_counted_with_their_own_provider_and_model() {
+        let events = parse_jsonl(CACHE_WARM);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].card_id, "claude");
+        assert_eq!(events[0].model, "claude-sonnet-4-5");
+        assert_eq!(events[0].reported_total_tokens, 50_000);
+        assert_eq!(events[0].tokens.cache_read, 50_000);
+        assert_eq!(events[0].carried_cost, Some(0.015));
+
+        let mut accumulator = DailyUsageAccumulator::default();
+        assert!(aggregate_into(
+            events,
+            "claude",
+            chrono::NaiveDate::MIN,
+            now(),
+            &pricing(),
+            &mut accumulator,
+        ));
+        let period = accumulator.build(now(), "From pi").today.unwrap();
+        assert_eq!(period.tokens, 50_000);
+        assert!(!period.cost_estimated);
+        assert!((period.estimated_cost_usd.unwrap() - 0.015).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn summary_usage_is_attributed_to_the_model_active_in_the_session() {
+        let summary_usage = serde_json::json!({
+            "input": 1000, "output": 200, "cacheRead": 0, "cacheWrite": 0,
+            "totalTokens": 1200, "cost": {"total": 0.02}
+        });
+        let session = [
+            r#"{"type":"session","version":3,"id":"s","timestamp":"2026-07-12T09:00:00.000Z","cwd":"/p"}"#.to_owned(),
+            r#"{"type":"model_change","id":"m0000000","parentId":null,"timestamp":"2026-07-12T09:00:01.000Z","provider":"openai-codex","modelId":"gpt-model"}"#.to_owned(),
+            serde_json::json!({
+                "type": "compaction", "id": "c0000000", "parentId": "m0000000",
+                "timestamp": "2026-07-12T09:30:00.000Z", "summary": "s",
+                "firstKeptEntryId": "c0000000", "tokensBefore": 10, "usage": summary_usage
+            })
+            .to_string(),
+            line("a0000000", "anthropic", "claude-model", "0.5"),
+            serde_json::json!({
+                "type": "branch_summary", "id": "b0000000", "parentId": "a0000000",
+                "timestamp": "2026-07-12T10:30:00.000Z", "fromId": "a0000000",
+                "summary": "s", "usage": summary_usage
+            })
+            .to_string(),
+            r#"{"type":"compaction","id":"n0000000","parentId":null,"timestamp":"2026-07-12T10:31:00.000Z","summary":"s","firstKeptEntryId":"n0000000","tokensBefore":1}"#.to_owned(),
+        ]
+        .join("
+");
+
+        let events = parse_jsonl(&session);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].card_id, "codex");
+        assert_eq!(events[0].model, "gpt-model");
+        assert_eq!(events[0].reported_total_tokens, 1200);
+        assert_eq!(events[0].carried_cost, Some(0.02));
+        assert_eq!(events[2].card_id, "claude");
+        assert_eq!(events[2].model, "claude-model");
+        assert_eq!(events[2].id.as_deref(), Some("b0000000"));
+    }
+
+    #[test]
+    fn summary_usage_without_a_known_model_is_skipped() {
+        let compaction = r#"{"type":"compaction","id":"c0000000","parentId":null,"timestamp":"2026-07-12T09:30:00.000Z","summary":"s","firstKeptEntryId":"c0000000","tokensBefore":10,"usage":{"input":1,"output":1,"totalTokens":2}}"#;
+        assert!(parse_jsonl(compaction).is_empty());
+    }
+
     #[test]
     fn future_dated_events_do_not_contribute_usage() {
-        let mut event = parse_line(&line("future", "anthropic", "priced-model", "0.5")).unwrap();
+        let mut event =
+            parse_line_alone(&line("future", "anthropic", "priced-model", "0.5")).unwrap();
         event.timestamp = now() + chrono::Duration::seconds(1);
         let mut accumulator = DailyUsageAccumulator::default();
 
@@ -441,7 +556,7 @@ mod tests {
 
     #[test]
     fn repeated_message_ids_are_counted_once_across_files() {
-        let event = parse_line(&line("duplicate", "anthropic", "model", "0.5")).unwrap();
+        let event = parse_line_alone(&line("duplicate", "anthropic", "model", "0.5")).unwrap();
         assert_eq!(deduplicate(vec![event.clone(), event]).len(), 1);
     }
 
