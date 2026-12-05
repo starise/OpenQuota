@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{hash_map::Entry, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -19,17 +19,29 @@ use super::{
     log_usage::{load_or_parse_log, parse_log_timestamp, LogCacheError},
 };
 
-const LOG_CACHE_SCHEMA_VERSION: u8 = 2;
+const LOG_CACHE_SCHEMA_VERSION: u8 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct PiUsageEvent {
     id: Option<String>,
+    session: PiSession,
     timestamp: DateTime<Utc>,
     card_id: String,
     model: String,
     carried_cost: Option<f64>,
     tokens: PiTokenBreakdown,
     reported_total_tokens: u64,
+}
+
+/// The session header of the file an event was read from. Pi entry IDs are short and only unique
+/// inside one session, so the header is what tells independent sessions from forks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct PiSession {
+    id: Option<String>,
+    started: Option<DateTime<Utc>>,
+    /// Set by `/fork`, `/clone` and `newSession({ parentSession })`; such a file starts with a
+    /// verbatim copy of the entries leading to the fork point.
+    is_fork: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,14 +170,39 @@ fn discover_files(directory: &Path) -> Vec<PathBuf> {
 /// assistant message), as pi itself resolves it.
 fn parse_jsonl(content: &str) -> Vec<PiUsageEvent> {
     let mut active_model: Option<(String, String)> = None;
+    let session = content.lines().next().map(parse_header).unwrap_or_default();
     content
         .lines()
         .filter(|line| line.contains("\"usage\"") || line.contains("\"model_change\""))
-        .filter_map(|line| parse_line(line, &mut active_model))
+        .filter_map(|line| parse_line(line, &session, &mut active_model))
         .collect()
 }
 
-fn parse_line(line: &str, active_model: &mut Option<(String, String)>) -> Option<PiUsageEvent> {
+fn parse_header(line: &str) -> PiSession {
+    let Ok(object) = serde_json::from_str::<Value>(line) else {
+        return PiSession::default();
+    };
+    if object.get("type").and_then(Value::as_str) != Some("session") {
+        return PiSession::default();
+    }
+    PiSession {
+        id: object.get("id").and_then(Value::as_str).map(str::to_owned),
+        started: object
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_log_timestamp),
+        is_fork: object
+            .get("parentSession")
+            .and_then(Value::as_str)
+            .is_some_and(|parent| !parent.trim().is_empty()),
+    }
+}
+
+fn parse_line(
+    line: &str,
+    session: &PiSession,
+    active_model: &mut Option<(String, String)>,
+) -> Option<PiUsageEvent> {
     let object = serde_json::from_str::<Value>(line).ok()?;
     let entry_type = object.get("type").and_then(Value::as_str)?;
     if entry_type == "model_change" {
@@ -215,6 +252,7 @@ fn parse_line(line: &str, active_model: &mut Option<(String, String)>) -> Option
 
     Some(PiUsageEvent {
         id: object.get("id").and_then(Value::as_str).map(str::to_owned),
+        session: session.clone(),
         timestamp,
         card_id: card_id.to_owned(),
         model: model.trim().to_owned(),
@@ -252,11 +290,32 @@ fn mapped_card(provider: &str) -> Option<&'static str> {
     }
 }
 
-fn deduplicate(events: Vec<PiUsageEvent>) -> Vec<PiUsageEvent> {
-    let mut seen = HashSet::new();
+/// Pi IDs are unique only within a session, so entries are keyed by session plus ID. The one
+/// legitimate repeat is a copy: a forked session starts with verbatim copies (same ID and
+/// timestamp) of the entries leading to the fork point, and a duplicated session file repeats
+/// its own session ID. Sessions are visited oldest first, so the original is the one kept; a
+/// fork whose source is missing keeps its entries.
+fn deduplicate(mut events: Vec<PiUsageEvent>) -> Vec<PiUsageEvent> {
+    events.sort_by_key(|event| event.session.started);
+    let mut seen: HashMap<(String, DateTime<Utc>), Option<String>> = HashMap::new();
     events
         .into_iter()
-        .filter(|event| event.id.as_ref().is_none_or(|id| seen.insert(id.clone())))
+        .filter(|event| {
+            let Some(id) = &event.id else {
+                return true;
+            };
+            match seen.entry((id.clone(), event.timestamp)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(event.session.id.clone());
+                    true
+                }
+                Entry::Occupied(owner) => {
+                    let same_session =
+                        event.session.id.is_some() && *owner.get() == event.session.id;
+                    !(event.session.is_fork || same_session)
+                }
+            }
+        })
         .collect()
 }
 
@@ -353,7 +412,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        aggregate_into, deduplicate, mapped_card, parse_jsonl, parse_line, scan_directory_into,
+        aggregate_into, mapped_card, parse_jsonl, parse_line, scan_directory_into,
         sessions_directory,
     };
     use crate::{
@@ -391,7 +450,7 @@ mod tests {
     }
 
     fn parse_line_alone(line: &str) -> Option<super::PiUsageEvent> {
-        parse_line(line, &mut None)
+        parse_line(line, &Default::default(), &mut None)
     }
 
     fn pricing() -> ModelPricing {
@@ -554,10 +613,124 @@ mod tests {
         assert!(accumulator.build(now(), "From pi").today.is_none());
     }
 
+    fn header(id: &str, started: &str, parent: Option<&str>) -> String {
+        let mut header = serde_json::json!({
+            "type": "session", "version": 3, "id": id, "timestamp": started, "cwd": "/p"
+        });
+        if let Some(parent) = parent {
+            header["parentSession"] = parent.into();
+        }
+        header.to_string()
+    }
+
+    fn scan_tokens(files: &[(&str, Vec<String>)]) -> u64 {
+        let directory = tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        for (name, lines) in files {
+            fs::write(
+                sessions.join(name),
+                lines.join(
+                    "
+",
+                ),
+            )
+            .unwrap();
+        }
+        let storage = Storage::open(&directory.path().join("cache.db")).unwrap();
+        let mut accumulator = DailyUsageAccumulator::default();
+        scan_directory_into(
+            &storage,
+            &sessions,
+            now(),
+            &pricing(),
+            "claude",
+            &mut accumulator,
+        )
+        .unwrap();
+        accumulator
+            .build(now(), "From pi")
+            .today
+            .map_or(0, |period| period.tokens)
+    }
+
     #[test]
-    fn repeated_message_ids_are_counted_once_across_files() {
-        let event = parse_line_alone(&line("duplicate", "anthropic", "model", "0.5")).unwrap();
-        assert_eq!(deduplicate(vec![event.clone(), event]).len(), 1);
+    fn independent_sessions_sharing_an_entry_id_both_count() {
+        let entry = line("deadbeef", "anthropic", "model", "0.5");
+        let tokens = scan_tokens(&[
+            (
+                "a.jsonl",
+                vec![
+                    header("one", "2026-07-12T09:00:00.000Z", None),
+                    entry.clone(),
+                ],
+            ),
+            (
+                "b.jsonl",
+                vec![header("two", "2026-07-12T09:30:00.000Z", None), entry],
+            ),
+        ]);
+        assert_eq!(tokens, 404);
+    }
+
+    #[test]
+    fn entries_copied_into_a_fork_are_counted_once() {
+        let copied = line("deadbeef", "anthropic", "model", "0.5");
+        let own = line("cafef00d", "anthropic", "model", "0.5");
+        let tokens = scan_tokens(&[
+            (
+                "parent.jsonl",
+                vec![
+                    header("one", "2026-07-12T09:00:00.000Z", None),
+                    copied.clone(),
+                ],
+            ),
+            (
+                "fork.jsonl",
+                vec![
+                    header(
+                        "two",
+                        "2026-07-12T09:30:00.000Z",
+                        Some("/sessions/parent.jsonl"),
+                    ),
+                    copied.clone(),
+                    own,
+                ],
+            ),
+            (
+                "grandchild.jsonl",
+                vec![
+                    header(
+                        "three",
+                        "2026-07-12T09:45:00.000Z",
+                        Some("/sessions/fork.jsonl"),
+                    ),
+                    copied,
+                ],
+            ),
+        ]);
+        assert_eq!(tokens, 404);
+    }
+
+    #[test]
+    fn a_fork_is_counted_when_its_parent_file_is_gone() {
+        let copied = line("deadbeef", "anthropic", "model", "0.5");
+        let tokens = scan_tokens(&[(
+            "fork.jsonl",
+            vec![
+                header("two", "2026-07-12T09:30:00.000Z", Some("/gone.jsonl")),
+                copied,
+            ],
+        )]);
+        assert_eq!(tokens, 202);
+    }
+
+    #[test]
+    fn a_duplicated_session_file_is_counted_once() {
+        let entry = line("deadbeef", "anthropic", "model", "0.5");
+        let lines = vec![header("one", "2026-07-12T09:00:00.000Z", None), entry];
+        let tokens = scan_tokens(&[("a.jsonl", lines.clone()), ("backup.jsonl", lines)]);
+        assert_eq!(tokens, 202);
     }
 
     #[test]
