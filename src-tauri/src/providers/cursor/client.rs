@@ -13,6 +13,7 @@ const REST_USAGE_URL: &str = "https://cursor.com/api/usage";
 const USAGE_SUMMARY_URL: &str = "https://cursor.com/api/usage-summary";
 const STRIPE_URL: &str = "https://cursor.com/api/auth/stripe";
 const CSV_URL: &str = "https://cursor.com/api/dashboard/export-usage-events-csv";
+const SAND_USAGE_URL: &str = "https://cursor.com/api/dashboard/get-sand-usage-status";
 const CLIENT_ID: &str = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB";
 
 #[derive(Debug)]
@@ -43,6 +44,7 @@ pub(super) struct Endpoints {
     pub usage_summary: String,
     pub stripe: String,
     pub csv: String,
+    pub sand_usage: String,
 }
 
 impl Default for Endpoints {
@@ -56,6 +58,7 @@ impl Default for Endpoints {
             usage_summary: USAGE_SUMMARY_URL.into(),
             stripe: STRIPE_URL.into(),
             csv: CSV_URL.into(),
+            sand_usage: SAND_USAGE_URL.into(),
         }
     }
 }
@@ -170,6 +173,31 @@ impl CursorClient {
         .map(Some)
     }
 
+    /// Reads the included pool shared by unified Cursor, X and Grok accounts.
+    pub fn fetch_sand_usage(
+        &self,
+        access_token: &str,
+    ) -> Result<Option<CursorResponse>, CursorError> {
+        let Some(session) = session(access_token) else {
+            return Ok(None);
+        };
+        self.send(
+            "sand-usage",
+            self.client
+                .post(&self.endpoints.sand_usage)
+                .header(
+                    "Cookie",
+                    format!("WorkosCursorSessionToken={}", session.session_token),
+                )
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("Origin", "https://cursor.com")
+                .body("{}")
+                .timeout(Duration::from_secs(5)),
+        )
+        .map(Some)
+    }
+
     pub fn fetch_usage_csv(
         &self,
         access_token: &str,
@@ -277,6 +305,7 @@ mod tests {
             usage_summary: format!("{base}/summary"),
             stripe: format!("{base}/stripe"),
             csv: format!("{base}/csv"),
+            sand_usage: format!("{base}/sand"),
         })
         .unwrap()
     }

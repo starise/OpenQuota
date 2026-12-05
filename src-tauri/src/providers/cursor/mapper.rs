@@ -10,6 +10,7 @@ use crate::{
 use super::CursorError;
 
 const BILLING_PERIOD_SECONDS: u64 = 30 * 24 * 60 * 60;
+const WEEKLY_POOL_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug)]
 pub struct CursorMappedUsage {
@@ -212,6 +213,77 @@ pub fn map_live_usage(
         quotas,
         value_metrics,
     })
+}
+
+/// The weekly included pool of a unified Cursor, X and Grok account, read from the
+/// sand usage status. Ordinary accounts, trial-only pools, pools that are not
+/// seven days long and pools past their reset return `None`.
+pub fn unified_weekly_pool(status: &Value, now: DateTime<Utc>) -> Option<QuotaWindow> {
+    if status.get("isUnified").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let has_limit = status
+        .get("includedLimitZero")
+        .and_then(Value::as_bool)
+        .map(|zero| !zero)
+        .or_else(|| {
+            status
+                .get("hasNonZeroIncludedLimit")
+                .and_then(Value::as_bool)
+        });
+    if has_limit != Some(true) {
+        return None;
+    }
+    let used = status.get("usagePercent").and_then(number)?;
+    let start = status.get("currentPeriodStart").and_then(iso_timestamp)?;
+    let reset = status
+        .get("nextResetTimestampUtc")
+        .and_then(iso_timestamp)
+        .filter(|reset| *reset > now)?;
+    let period = reset.signed_duration_since(start).num_seconds();
+    if (period - WEEKLY_POOL_SECONDS).abs() > 60 * 60 {
+        return None;
+    }
+    Some(percent_quota(
+        "usage",
+        "Weekly",
+        used,
+        Some(reset),
+        WEEKLY_POOL_SECONDS as u64,
+    ))
+}
+
+/// A unified account's card: the weekly pool replaces the monthly plan meters,
+/// while on-demand spend and credits are kept when Cursor reports them.
+pub fn map_unified_usage(
+    pool: QuotaWindow,
+    usage: &Value,
+    plan_name: Option<&str>,
+    credit_grants: Option<&Value>,
+    stripe_balance_cents: f64,
+) -> CursorMappedUsage {
+    let mut quotas = vec![pool];
+    let mut value_metrics = Vec::new();
+    match map_live_usage(usage, plan_name, credit_grants, stripe_balance_cents) {
+        Ok(live) => {
+            quotas.extend(
+                live.quotas
+                    .into_iter()
+                    .filter(|quota| quota.id == "onDemand"),
+            );
+            value_metrics = live.value_metrics;
+        }
+        Err(_) => {
+            if let Some(remaining) = credits_remaining(credit_grants, stripe_balance_cents) {
+                value_metrics.push(dollar_value("credits", "Credits", remaining / 100.0));
+            }
+        }
+    }
+    CursorMappedUsage {
+        plan: plan_label(plan_name),
+        quotas,
+        value_metrics,
+    }
 }
 
 pub fn map_request_usage(
@@ -717,6 +789,62 @@ mod tests {
         assert_eq!(mapped.quotas[0].used_value, Some(125.0));
         assert_eq!(mapped.value_metrics[0].id, "onDemand");
         assert_eq!(mapped.value_metrics[0].values[0].number, 42.0);
+    }
+
+    #[test]
+    fn unified_weekly_pool_requires_a_unified_account_with_an_included_limit() {
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+        let status = json!({
+            "isUnified": true,
+            "usagePercent": 42.5,
+            "includedLimitZero": false,
+            "currentPeriodStart": "2026-07-13T00:00:00Z",
+            "nextResetTimestampUtc": "2026-07-20T00:00:00Z"
+        });
+        let pool = unified_weekly_pool(&status, now).unwrap();
+        assert_eq!(pool.id, "usage");
+        assert_eq!(pool.label, "Weekly");
+        assert_eq!(pool.used_percent, 42.5);
+        assert_eq!(pool.period_seconds, 7 * 24 * 60 * 60);
+
+        let with = |key: &str, value: Value| {
+            let mut status = status.clone();
+            status[key] = value;
+            status
+        };
+        for other in [
+            with("isUnified", json!(false)),
+            with("includedLimitZero", json!(true)),
+            with("nextResetTimestampUtc", json!("2026-07-14T00:00:00Z")),
+            with("currentPeriodStart", json!("2026-06-20T00:00:00Z")),
+            with("usagePercent", Value::Null),
+        ] {
+            assert!(unified_weekly_pool(&other, now).is_none());
+        }
+        let mut legacy = status.clone();
+        legacy.as_object_mut().unwrap().remove("includedLimitZero");
+        legacy["hasNonZeroIncludedLimit"] = json!(true);
+        assert!(unified_weekly_pool(&legacy, now).is_some());
+    }
+
+    #[test]
+    fn unified_usage_keeps_credits_when_the_monthly_usage_is_unusable() {
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+        let pool = unified_weekly_pool(
+            &json!({
+                "isUnified": true,
+                "usagePercent": 10,
+                "hasNonZeroIncludedLimit": true,
+                "currentPeriodStart": "2026-07-13T00:00:00Z",
+                "nextResetTimestampUtc": "2026-07-20T00:00:00Z"
+            }),
+            now,
+        )
+        .unwrap();
+        let mapped = map_unified_usage(pool, &json!({"enabled": true}), None, None, 1500.0);
+        assert_eq!(mapped.quotas.len(), 1);
+        assert_eq!(mapped.value_metrics[0].id, "credits");
+        assert_eq!(mapped.value_metrics[0].values[0].number, 15.0);
     }
 
     #[test]
