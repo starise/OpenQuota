@@ -62,11 +62,9 @@ pub fn map_quota(body: &Value) -> Result<Vec<QuotaWindow>, ZaiError> {
 
     let mut session = None;
     let mut weekly = None;
-    for entry in limits
-        .iter()
-        .copied()
-        .filter(|entry| matches_limit(entry, "TOKENS_LIMIT"))
-    {
+    for entry in limits.iter().copied().filter(|entry| {
+        matches_limit(entry, "TOKENS_LIMIT") || matches_limit(entry, "CREDIT_LIMIT")
+    }) {
         let Some(window) = classify_token_window(entry)? else {
             continue;
         };
@@ -80,18 +78,14 @@ pub fn map_quota(body: &Value) -> Result<Vec<QuotaWindow>, ZaiError> {
         }
     }
 
-    let web_searches = limits
+    let mcp = limits
         .iter()
         .copied()
         .find(|entry| matches_limit(entry, "TIME_LIMIT"))
-        .map(web_search_quota)
+        .map(mcp_quota)
         .transpose()?;
 
-    Ok(session
-        .into_iter()
-        .chain(weekly)
-        .chain(web_searches)
-        .collect())
+    Ok(session.into_iter().chain(weekly).chain(mcp).collect())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -161,7 +155,7 @@ fn percent_quota(
     })
 }
 
-fn web_search_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindow, ZaiError> {
+fn mcp_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindow, ZaiError> {
     let used = number(entry.get("currentValue"))
         .filter(|value| *value >= 0.0)
         .ok_or(ZaiError::InvalidResponse)?;
@@ -170,7 +164,7 @@ fn web_search_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindo
         .ok_or(ZaiError::InvalidResponse)?;
     Ok(QuotaWindow {
         id: "webSearches".into(),
-        label: "Web Searches".into(),
+        label: "MCP".into(),
         used_percent: if limit > 0.0 {
             (used / limit * 100.0).clamp(0.0, 100.0)
         } else {
@@ -181,7 +175,7 @@ fn web_search_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindo
         format: QuotaFormat::Count,
         used_value: Some(used),
         limit_value: Some(limit),
-        unit: Some("searches".into()),
+        unit: Some("calls".into()),
         estimated: false,
         source_note: None,
     })
@@ -227,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_payload_maps_session_weekly_web_searches_and_plan() {
+    fn captured_payload_maps_session_weekly_mcp_and_plan() {
         let mapped = map_usage(&captured_quota(), Some(&captured_subscription())).unwrap();
 
         assert_eq!(mapped.plan.as_deref(), Some("GLM Coding Pro"));
@@ -249,14 +243,14 @@ mod tests {
         let weekly = &mapped.quotas[1];
         assert_eq!(weekly.period_seconds, 7 * 24 * 60 * 60);
 
-        let web = &mapped.quotas[2];
-        assert_eq!(web.format, QuotaFormat::Count);
-        assert_eq!(web.used_value, Some(0.0));
-        assert_eq!(web.limit_value, Some(1_000.0));
-        assert_eq!(web.unit.as_deref(), Some("searches"));
-        assert_eq!(web.period_seconds, MONTHLY_PERIOD_SECONDS);
-        assert!(!web.estimated);
-        assert_eq!(web.source_note, None);
+        let mcp = &mapped.quotas[2];
+        assert_eq!(mcp.format, QuotaFormat::Count);
+        assert_eq!(mcp.used_value, Some(0.0));
+        assert_eq!(mcp.limit_value, Some(1_000.0));
+        assert_eq!(mcp.unit.as_deref(), Some("calls"));
+        assert_eq!(mcp.period_seconds, MONTHLY_PERIOD_SECONDS);
+        assert!(!mcp.estimated);
+        assert_eq!(mcp.source_note, None);
     }
 
     #[test]
@@ -273,6 +267,30 @@ mod tests {
         assert_eq!(mapped[1].id, "weekly");
         assert_eq!(mapped[1].period_seconds, 3 * 24 * 60 * 60);
         assert_eq!(mapped[1].used_percent, 100.0);
+    }
+
+    #[test]
+    fn credit_limits_map_session_and_weekly_windows() {
+        let mapped = map_quota(&json!({"data":{"limits":[
+            {"type":"CREDIT_LIMIT","unit":3,"number":5,"usage":500,
+             "currentValue":475,"remaining":25,"percentage":95,
+             "nextResetTime":1782724971179_i64},
+            {"type":"CREDIT_LIMIT","unit":6,"number":1,"usage":3000,
+             "currentValue":1200,"remaining":1800,"percentage":40}
+        ]}}))
+        .unwrap();
+
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped[0].id, "session");
+        assert_eq!(mapped[0].used_percent, 95.0);
+        assert_eq!(mapped[0].period_seconds, 5 * 60 * 60);
+        assert_eq!(
+            mapped[0].resets_at,
+            Utc.timestamp_millis_opt(1_782_724_971_179).single()
+        );
+        assert_eq!(mapped[1].id, "weekly");
+        assert_eq!(mapped[1].used_percent, 40.0);
+        assert_eq!(mapped[1].period_seconds, 7 * 24 * 60 * 60);
     }
 
     #[test]
