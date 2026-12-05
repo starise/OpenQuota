@@ -330,6 +330,7 @@ fn map_window(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 
@@ -361,6 +362,7 @@ fn map_reset_credits(body: &Value, dedicated: Option<&UsageResponse>) -> Option<
             kind: MetricValueKind::Count,
             label: Some("available".into()),
             estimated: false,
+            currency: None,
         }],
         expiries_at,
         resets: Vec::new(),
@@ -391,12 +393,14 @@ fn credits_metric(remaining: f64) -> ValueMetric {
                 kind: MetricValueKind::Dollars,
                 label: None,
                 estimated: true,
+                currency: None,
             },
             MetricValue {
                 number: credits,
                 kind: MetricValueKind::Count,
                 label: Some("credits".into()),
                 estimated: false,
+                currency: None,
             },
         ],
         expiries_at: Vec::new(),

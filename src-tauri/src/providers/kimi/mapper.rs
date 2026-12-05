@@ -116,6 +116,7 @@ fn ratio_pool_quota(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 
@@ -147,6 +148,7 @@ fn weekly_quota(body: &Value) -> Result<QuotaWindow, KimiError> {
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 
@@ -192,6 +194,7 @@ fn session_quota(body: &Value) -> Result<Option<QuotaWindow>, KimiError> {
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     }))
 }
 

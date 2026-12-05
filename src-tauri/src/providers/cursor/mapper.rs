@@ -612,6 +612,7 @@ fn quota(
         unit: (format == QuotaFormat::Count).then(|| "requests".into()),
         estimated: false,
         source_note: None,
+        currency: None,
     }
 }
 
@@ -634,6 +635,7 @@ fn percent_quota(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     }
 }
 
@@ -646,6 +648,7 @@ fn dollar_value(id: &str, label: &str, amount: f64) -> ValueMetric {
             kind: MetricValueKind::Dollars,
             label: None,
             estimated: false,
+            currency: None,
         }],
         expiries_at: Vec::new(),
         resets: Vec::new(),

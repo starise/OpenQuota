@@ -76,6 +76,7 @@ fn quota(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 

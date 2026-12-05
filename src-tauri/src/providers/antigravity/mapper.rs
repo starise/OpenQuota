@@ -164,6 +164,7 @@ fn quota_window(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     }
 }
 
@@ -296,6 +297,7 @@ pub fn build_legacy_quotas(configs: Vec<ModelConfig>) -> Vec<QuotaWindow> {
             unit: None,
             estimated: false,
             source_note: None,
+            currency: None,
         })
     })
     .collect()

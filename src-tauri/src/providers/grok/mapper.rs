@@ -70,6 +70,7 @@ fn weekly_quota(config: &CreditsConfig) -> Option<QuotaWindow> {
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 

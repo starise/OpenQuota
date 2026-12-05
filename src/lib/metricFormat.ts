@@ -15,31 +15,58 @@ const fullNumberFormatter = new Intl.NumberFormat('en-US', {
   minimumFractionDigits: 0,
   maximumFractionDigits: 1,
 });
-const currencyFormatter = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
-});
-const wholeDollarFormatter = new Intl.NumberFormat('en-US', {
-  style: 'currency',
-  currency: 'USD',
-  minimumFractionDigits: 0,
-  maximumFractionDigits: 0,
-});
+const moneyFormatters = new Map<string, Intl.NumberFormat>();
+
+function moneyFormatter(currency: string, kind: 'compact' | 'cents' | 'whole' | 'plain') {
+  const key = `${currency}:${kind}`;
+  let formatter = moneyFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency,
+      ...(kind === 'compact'
+        ? { notation: 'compact', maximumFractionDigits: 1 }
+        : kind === 'whole'
+          ? { minimumFractionDigits: 0, maximumFractionDigits: 0 }
+          : { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+      ...(kind === 'plain' ? { useGrouping: false } : {}),
+    });
+    moneyFormatters.set(key, formatter);
+  }
+  return formatter;
+}
+
+/** A provider's ISO 4217 code when Intl accepts it, otherwise USD. */
+function currencyCode(currency?: string | null) {
+  const code = currency?.trim().toUpperCase();
+  if (!code || !/^[A-Z]{3}$/.test(code)) return 'USD';
+  try {
+    moneyFormatter(code, 'cents');
+    return code;
+  } catch {
+    return 'USD';
+  }
+}
+
+/** An amount with two decimals and no grouping, as in quota readings. */
+export function formatCurrencyAmount(value: number, currency?: string | null) {
+  return moneyFormatter(currencyCode(currency), 'plain').format(value);
+}
 
 export function formatMetricNumber(
   value: number,
   kind: MetricNumberKind,
   style: MetricNumberStyle,
+  currency?: string | null,
 ) {
   if (!Number.isFinite(value)) return '—';
   if (kind === 'percent') return `${Math.round(Math.min(100, Math.max(0, value)))}%`;
   if (kind === 'dollars') {
+    const code = currencyCode(currency);
     if (Math.abs(value) >= 1000 && style !== 'full') {
-      return `${value < 0 ? '-' : ''}$${compactFormatter.format(Math.abs(value))}`;
+      return moneyFormatter(code, 'compact').format(value);
     }
-    return style === 'tray' ? wholeDollarFormatter.format(value) : currencyFormatter.format(value);
+    return moneyFormatter(code, style === 'tray' ? 'whole' : 'cents').format(value);
   }
   if (style !== 'full' && Math.abs(value) >= 1000) return compactFormatter.format(value);
   return (style === 'full' ? fullNumberFormatter : rowNumberFormatter).format(value);
@@ -50,8 +77,9 @@ export function formatMetricValue(
   kind: MetricNumberKind,
   style: MetricNumberStyle,
   label?: string,
+  currency?: string | null,
 ) {
-  const formatted = formatMetricNumber(value, kind, style);
+  const formatted = formatMetricNumber(value, kind, style, currency);
   return label ? `${formatted} ${label}` : formatted;
 }
 

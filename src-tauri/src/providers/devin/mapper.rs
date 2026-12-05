@@ -109,6 +109,7 @@ fn map_user_status(
                     kind: MetricValueKind::Dollars,
                     label: None,
                     estimated: false,
+                    currency: None,
                 }],
                 expiries_at: Vec::new(),
                 resets: Vec::new(),
@@ -162,6 +163,7 @@ fn quota(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     }
 }
 

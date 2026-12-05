@@ -10,6 +10,8 @@ export interface QuotaWindow {
   unit?: string | null;
   estimated: boolean;
   sourceNote?: string | null;
+  /** ISO 4217 code of a provider-reported amount; absent means USD. */
+  currency?: string | null;
 }
 
 export interface MetricValue {
@@ -17,6 +19,8 @@ export interface MetricValue {
   kind: 'count' | 'dollars';
   label?: string | null;
   estimated: boolean;
+  /** ISO 4217 code of a provider-reported amount; absent means USD. */
+  currency?: string | null;
 }
 
 export interface ValueMetric {

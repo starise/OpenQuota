@@ -393,6 +393,7 @@ mod tests {
             unit: None,
             estimated: false,
             source_note: None,
+            currency: None,
         }
     }
 
@@ -702,6 +703,7 @@ mod tests {
                 unit: None,
                 estimated: false,
                 source_note: None,
+                currency: None,
             }],
             value_metrics: Vec::new(),
             status_metrics: Vec::new(),
@@ -795,6 +797,7 @@ mod tests {
                 unit: None,
                 estimated: false,
                 source_note: None,
+                currency: None,
             }],
             value_metrics: Vec::new(),
             status_metrics: Vec::new(),

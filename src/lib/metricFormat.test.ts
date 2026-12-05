@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatCurrencyAmount,
   formatMetricNumber,
   formatMetricValue,
   formatSpendValue,
@@ -34,5 +35,21 @@ describe('shared metric formatting', () => {
       primary: '461.8',
       unit: 'million',
     });
+  });
+
+  it('formats provider amounts in their own currency', () => {
+    expect(formatMetricNumber(12.5, 'dollars', 'row', 'EUR')).toBe('€12.50');
+    expect(formatMetricNumber(12.4, 'dollars', 'tray', 'EUR')).toBe('€12');
+    expect(formatMetricNumber(-2059.07, 'dollars', 'row', 'EUR')).toBe('-€2.1K');
+    expect(formatMetricNumber(2059.07, 'dollars', 'full', 'GBP')).toBe('£2,059.07');
+    expect(formatMetricValue(12.5, 'dollars', 'row', 'spent', 'EUR')).toBe('€12.50 spent');
+  });
+
+  it('falls back to USD when the currency is missing or invalid', () => {
+    expect(formatMetricNumber(12.5, 'dollars', 'row', null)).toBe('$12.50');
+    expect(formatMetricNumber(12.5, 'dollars', 'row', 'euro')).toBe('$12.50');
+    expect(formatCurrencyAmount(2059.07)).toBe('$2059.07');
+    expect(formatCurrencyAmount(2059.07, 'EUR')).toBe('€2059.07');
+    expect(formatCurrencyAmount(1.5, '')).toBe('$1.50');
   });
 });

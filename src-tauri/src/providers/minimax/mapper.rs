@@ -146,6 +146,7 @@ fn quota_from_model(model: &Value, window: Window) -> Result<Option<QuotaWindow>
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     }))
 }
 
@@ -167,6 +168,7 @@ fn unlimited_quota(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     }
 }
 
