@@ -4,14 +4,15 @@ OpenQuota tracks the usage and quota information available for your GitHub Copil
 
 ## What it tracks
 
-| Metric      | Meaning                                                             |
-| ----------- | ------------------------------------------------------------------- |
-| Credits     | Included premium-request or AI-credit usage                         |
-| Extra Usage | Additional usage reported after the included allowance              |
-| Org Credits | Organization-wide credit usage when billing access is available     |
-| Org Spend   | Organization-wide additional spend when billing access is available |
-| Chat        | Chat quota for accounts where GitHub reports one                    |
-| Completions | Completion quota for accounts where GitHub reports one              |
+| Metric       | Meaning                                                                    |
+| ------------ | -------------------------------------------------------------------------- |
+| Credits      | Included premium-request or AI-credit usage                                |
+| Extra Usage  | Additional usage reported after the included allowance                     |
+| Seat Credits | Credits used by your seat when GitHub reports a count without an allowance |
+| Org Credits  | Organization-wide credit usage when billing access is available            |
+| Org Spend    | Organization-wide additional spend when billing access is available        |
+| Chat         | Chat quota for accounts where GitHub reports one                           |
+| Completions  | Completion quota for accounts where GitHub reports one                     |
 
 The available metrics depend on the Copilot plan and whether the account is managed by an
 organization.

@@ -62,6 +62,16 @@ pub(crate) fn definition() -> ProviderDefinition {
                 None,
             ),
             MetricDefinition::value(
+                "copilot.seatCredits",
+                "Seat Credits",
+                "seatCredits",
+                true,
+                MetricSection::OnDemand,
+                false,
+                "SC",
+                None,
+            ),
+            MetricDefinition::value(
                 "copilot.orgCredits",
                 "Org Credits",
                 "orgCredits",
@@ -185,7 +195,9 @@ impl CopilotProvider {
                     Err(error) => return ControlFlow::Break(Err(error)),
                 };
                 if mapped.is_org_managed_seat {
-                    mapped.value_metrics = self.org_billing_metrics(token.as_str());
+                    mapped
+                        .value_metrics
+                        .extend(self.org_billing_metrics(token.as_str()));
                 }
                 ControlFlow::Break(Ok(ProviderSnapshot {
                     provider_id: "copilot".into(),
@@ -762,6 +774,62 @@ mod tests {
     }
 
     #[test]
+    fn seat_credits_stay_separate_from_organization_totals() {
+        let mut body = business_body();
+        body["quota_snapshots"]["premium_interactions"]["credits_used"] = json!(12);
+        let (provider, server) = routed_provider(
+            Some("secret-token"),
+            vec![
+                route("/copilot_internal/user", 200, body),
+                route("/user/orgs", 200, json!([{"login":"acme"}])),
+                route(
+                    "/orgs/acme/settings/billing/usage/summary",
+                    200,
+                    org_summary(298.5, 1.25),
+                ),
+            ],
+            3,
+        );
+
+        let snapshot = provider.refresh().unwrap();
+        server.finish();
+
+        let find = |id: &str| {
+            snapshot
+                .value_metrics
+                .iter()
+                .find(|metric| metric.id == id)
+                .unwrap()
+                .values[0]
+                .number
+        };
+        assert_eq!(find("seatCredits"), 12.0);
+        assert_eq!(find("orgCredits"), 298.5);
+        assert_eq!(find("orgSpend"), 1.25);
+    }
+
+    #[test]
+    fn seat_credits_survive_when_organization_billing_is_unavailable() {
+        let mut body = business_body();
+        body["quota_snapshots"]["premium_interactions"]["credits_used"] = json!(12);
+        let (provider, server) = routed_provider(
+            Some("secret-token"),
+            vec![
+                route("/copilot_internal/user", 200, body),
+                route("/user/orgs", 200, json!([{"login":"acme"}])),
+                route("/orgs/acme/settings/billing/usage/summary", 403, json!({})),
+            ],
+            3,
+        );
+
+        let snapshot = provider.refresh().unwrap();
+        server.finish();
+
+        assert_eq!(snapshot.value_metrics.len(), 1);
+        assert_eq!(snapshot.value_metrics[0].id, "seatCredits");
+    }
+
+    #[test]
     fn optional_org_permission_and_malformed_responses_keep_the_plan_only_card() {
         for (status, body) in [(403, json!({})), (200, json!({"organization":"acme"}))] {
             let (provider, server) = routed_provider(
@@ -896,6 +964,7 @@ mod tests {
             [
                 "copilot.premium",
                 "copilot.extra",
+                "copilot.seatCredits",
                 "copilot.orgCredits",
                 "copilot.orgSpend",
                 "copilot.chat",
