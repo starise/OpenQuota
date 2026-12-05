@@ -476,16 +476,13 @@ fn aggregate_into(
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty());
-        let cost = event
-            .cost_usd
-            .or_else(|| pricing.estimated_cost_dollars(model_name?, tokens, true));
-        if let Some(cost) = cost {
-            accumulator.add(
-                date,
-                tokens.total_tokens(),
-                cost,
-                model_name.unwrap_or("Unattributed"),
-            );
+        let name = model_name.unwrap_or("Unattributed");
+        if let Some(cost) = event.cost_usd {
+            accumulator.add_exact(date, tokens.total_tokens(), cost, name);
+        } else if let Some(cost) =
+            model_name.and_then(|model| pricing.estimated_cost_dollars(model, tokens, true))
+        {
+            accumulator.add(date, tokens.total_tokens(), cost, name);
         } else if tokens.total_tokens() > 0 {
             accumulator.add_unpriced(
                 date,
@@ -820,6 +817,17 @@ mod tests {
         let spaced = r#"{ "timestamp": "2026-07-15T08:00:00Z", "message": { "model": "claude-opus-4-6", "usage" : { "input_tokens": 7, "output_tokens": 3 } } }"#;
         assert_eq!(parse_jsonl(nested).len(), 1);
         assert_eq!(parse_jsonl(spaced).len(), 1);
+    }
+
+    #[test]
+    fn explicit_cost_is_exact_and_missing_cost_is_estimated() {
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+        let logged = r#"{"timestamp":"2026-07-15T08:00:00Z","costUSD":1.75,"message":{"model":"claude-opus-4-6","usage":{"input_tokens":500,"output_tokens":20}}}"#;
+        let unlogged = r#"{"timestamp":"2026-07-15T08:00:00Z","message":{"model":"claude-opus-4-6","usage":{"input_tokens":500,"output_tokens":20}}}"#;
+        let exact = aggregate(parse_jsonl(logged), now, &test_bundled_pricing());
+        assert!(!exact.today.unwrap().cost_estimated);
+        let estimated = aggregate(parse_jsonl(unlogged), now, &test_bundled_pricing());
+        assert!(estimated.today.unwrap().cost_estimated);
     }
 
     #[test]
