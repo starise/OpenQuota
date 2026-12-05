@@ -40,3 +40,33 @@ test('confirms and claims the chosen Claude reset by its grant', async ({ page }
     },
   ]);
 });
+
+test('explains an unconfirmed claim and retries it under the same request', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => window.__OPENQUOTA_E2E__?.setClaimOutcome('resetUnconfirmed'));
+  await page.getByRole('button', { name: 'Rate Limit Resets: 3 available' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Rate Limit Resets details' });
+  const confirm = dialog.getByRole('button', { name: 'Use reset', exact: true });
+
+  await dialog
+    .getByRole('button', { name: /Use reset expiring/ })
+    .first()
+    .click();
+  await confirm.click();
+  await expect(dialog.getByRole('status')).toHaveText(
+    "Claude hasn't confirmed this reset yet. The list was refreshed; use it again only if it's still listed.",
+  );
+  await expect(dialog).toBeFocused();
+
+  await page.evaluate(() => window.__OPENQUOTA_E2E__?.setClaimOutcome('success'));
+  await dialog
+    .getByRole('button', { name: /Use reset expiring/ })
+    .first()
+    .click();
+  await confirm.click();
+  await expect(dialog.getByRole('status')).toHaveText('Reset applied.');
+
+  const [first, retry] = await page.evaluate(claimCalls);
+  expect(first.args.grantId).toBe('first');
+  expect(retry.args.redeemRequestId).toBe(first.args.redeemRequestId);
+});

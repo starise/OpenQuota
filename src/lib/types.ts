@@ -43,7 +43,16 @@ export interface StatusMetric {
   subtitle?: string | null;
 }
 
-export type ResetClaimOutcome = 'success' | 'nothingToReset' | 'noCredit' | 'failed';
+export type ResetClaimOutcome =
+  | 'success'
+  | 'nothingToReset'
+  | 'noCredit'
+  | 'notNextGrant'
+  | 'cooldown'
+  | 'paused'
+  | 'resetUnconfirmed'
+  | 'stampIndeterminate'
+  | 'failed';
 
 export interface ProviderNotice {
   id: string;

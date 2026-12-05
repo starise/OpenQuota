@@ -221,6 +221,11 @@ pub fn outcome_from_claim(status: StatusCode, body: &Value) -> ResetClaimOutcome
         Some("reset" | "already_used") => ResetClaimOutcome::Success,
         Some("not_limited") => ResetClaimOutcome::NothingToReset,
         Some("ineligible" | "no_grant" | "unknown_grant") => ResetClaimOutcome::NoCredit,
+        Some("not_next_grant") => ResetClaimOutcome::NotNextGrant,
+        Some("cooldown") => ResetClaimOutcome::Cooldown,
+        Some("paused") => ResetClaimOutcome::Paused,
+        Some("reset_unconfirmed") => ResetClaimOutcome::ResetUnconfirmed,
+        Some("stamp_indeterminate") => ResetClaimOutcome::StampIndeterminate,
         _ => ResetClaimOutcome::Failed,
     }
 }
@@ -488,7 +493,23 @@ mod tests {
             ),
             (
                 json!({"result": "unavailable", "reason": "cooldown"}),
-                ResetClaimOutcome::Failed,
+                ResetClaimOutcome::Cooldown,
+            ),
+            (
+                json!({"result": "unavailable", "reason": "paused"}),
+                ResetClaimOutcome::Paused,
+            ),
+            (
+                json!({"result": "not_next_grant"}),
+                ResetClaimOutcome::NotNextGrant,
+            ),
+            (
+                json!({"result": "reset_unconfirmed"}),
+                ResetClaimOutcome::ResetUnconfirmed,
+            ),
+            (
+                json!({"result": "stamp_indeterminate"}),
+                ResetClaimOutcome::StampIndeterminate,
             ),
             (
                 json!({"result": "something_new"}),

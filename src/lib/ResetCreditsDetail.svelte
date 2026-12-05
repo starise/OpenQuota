@@ -48,12 +48,13 @@
           grantId: null,
           expiresAt,
           claimable: true,
+          next: false,
           restores: [] as string[],
         })),
   );
 
   const entries = $derived(
-    sources.map(({ grantId, expiresAt: expiry, claimable, restores }, index) => {
+    sources.map(({ grantId, expiresAt: expiry, claimable, next, restores }, index) => {
       const timestamp = new Date(expiry).getTime();
       const remaining = timestamp - now;
       const severity =
@@ -74,6 +75,7 @@
         grantId,
         expiry,
         claimable,
+        next,
         confirmation: confirmationMessage(restores),
         number: index + 1,
         severity,
@@ -93,17 +95,36 @@
     return `Refills your ${limits} now. This can't be undone.`;
   }
 
-  const resultMessage = $derived(
-    result?.outcome === 'success'
-      ? 'Reset applied.'
-      : result?.outcome === 'nothingToReset'
-        ? 'No active limit needs resetting.'
-        : result?.outcome === 'noCredit'
-          ? 'This reset is no longer available.'
-          : result?.outcome === 'failed'
-            ? 'Could not use this reset. Try again.'
-            : null,
-  );
+  // The backend refreshes the reset list before it answers, so an uncertain outcome already shows
+  // whether the reset is still there.
+  const uncertainRetry = "The list was refreshed; use it again only if it's still listed.";
+  const resultMessages: Record<ResetClaimOutcome, string> = {
+    success: 'Reset applied.',
+    nothingToReset: 'No active limit needs resetting.',
+    noCredit: 'This reset is no longer available.',
+    notNextGrant: 'Claude wants another reset used first. Nothing was used.',
+    cooldown: 'Resets are cooling down after a recent one. Nothing was used; try again later.',
+    paused: 'This reset is paused for now. Nothing was used.',
+    resetUnconfirmed: `Claude hasn't confirmed this reset yet. ${uncertainRetry}`,
+    stampIndeterminate: `Claude couldn't tell whether this reset was recorded. ${uncertainRetry}`,
+    failed: 'Could not use this reset. Try again.',
+  };
+  const nextEntry = $derived(entries.find((entry) => entry.next));
+
+  const resultMessage = $derived.by(() => {
+    if (!result) return null;
+    if (result.outcome === 'notNextGrant' && nextEntry) {
+      return `Claude wants the reset expiring ${nextEntry.exact} used first. Nothing was used.`;
+    }
+    return resultMessages[result.outcome] ?? resultMessages.failed;
+  });
+
+  // A claim that may have landed keeps its request id, so a retry can't spend a second reset.
+  function keepsRequestId(outcome: ResetClaimOutcome) {
+    return (
+      outcome === 'failed' || outcome === 'resetUnconfirmed' || outcome === 'stampIndeterminate'
+    );
+  }
 
   function handleKeydown(event: KeyboardEvent) {
     if (event.key !== 'Escape') return;
@@ -157,7 +178,7 @@
     pendingEntry = null;
     confirmingEntry = null;
     claimTriggerIndex = null;
-    if (outcome !== 'failed') requestIds.delete(entry.claimKey);
+    if (!keepsRequestId(outcome)) requestIds.delete(entry.claimKey);
     await tick();
     dialogElement?.focus();
   }

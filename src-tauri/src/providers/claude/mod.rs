@@ -699,8 +699,20 @@ impl ClaudeProvider {
                         status.record_claim(&grant.id, resets::claimed_resets_left(&body));
                     }
                 }
-                ResetClaimOutcome::NoCredit => self.forget_cached_reset_grants(now),
-                ResetClaimOutcome::NothingToReset | ResetClaimOutcome::Failed => {}
+                ResetClaimOutcome::NoCredit | ResetClaimOutcome::NotNextGrant => {
+                    self.forget_cached_reset_grants(now)
+                }
+                // Whether the reset was spent is unknown, so the refresh behind the claim reads
+                // the grants again even though they were read for this claim.
+                ResetClaimOutcome::ResetUnconfirmed | ResetClaimOutcome::StampIndeterminate => {
+                    if let Ok(mut cache) = self.reset_grants.lock() {
+                        cache.asked_at = None;
+                    }
+                }
+                ResetClaimOutcome::NothingToReset
+                | ResetClaimOutcome::Cooldown
+                | ResetClaimOutcome::Paused
+                | ResetClaimOutcome::Failed => {}
             }
             return outcome;
         }
@@ -1302,6 +1314,29 @@ mod tests {
         let status = cache.status.as_ref().unwrap();
         assert_eq!(status.grants[0].resets_left, 1);
         assert_eq!(status.grants[1].resets_left, 0);
+    }
+
+    #[test]
+    fn an_unconfirmed_claim_reads_the_grants_again_before_a_retry() {
+        let directory = tempdir().unwrap();
+        let provider = scoped_provider(directory.path());
+        let grants = r#"{"cedar_ember":{"eligible":true,"grants":[{"id":"full-reset","resets_left":1,"ends_at":"2099-02-01T00:00:00Z"}]}}"#;
+        let profile = r#"{"organization":{"uuid":"0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"}}"#;
+        let unconfirmed = r#"{"result":"reset_unconfirmed"}"#;
+        let (base, server) = serve_json(vec![grants.into(), profile.into(), unconfirmed.into()]);
+
+        let outcome = provider.claim_reset(
+            &ClaudeOAuthConfig::new(&base),
+            Some("full-reset"),
+            "request-1",
+        );
+
+        assert_eq!(outcome, ResetClaimOutcome::ResetUnconfirmed);
+        assert_eq!(server.join().unwrap().len(), 3);
+        let cache = provider.reset_grants.lock().unwrap();
+        // The refresh behind the claim reads the grants again, and the listed reset stays.
+        assert_eq!(cache.asked_at, None);
+        assert_eq!(cache.status.as_ref().unwrap().grants[0].resets_left, 1);
     }
 
     #[test]
