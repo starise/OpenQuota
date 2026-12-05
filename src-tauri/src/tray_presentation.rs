@@ -369,9 +369,18 @@ fn value_metric(
     })
 }
 
+fn format_dollars(number: f64, decimals: usize) -> String {
+    let text = format!("{:.decimals$}", number.abs());
+    if number < 0.0 && text.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+        format!("-${text}")
+    } else {
+        format!("${text}")
+    }
+}
+
 fn format_tray_value(value: &MetricValue) -> String {
     let number = match value.kind {
-        MetricValueKind::Dollars => format!("${:.0}", value.number),
+        MetricValueKind::Dollars => format_dollars(value.number, 0),
         MetricValueKind::Count => format_tokens(value.number.max(0.0) as u64),
     };
     value
@@ -383,7 +392,7 @@ fn format_tray_value(value: &MetricValue) -> String {
 
 fn format_detail_value(value: &MetricValue) -> String {
     let number = match value.kind {
-        MetricValueKind::Dollars => format!("${:.2}", value.number),
+        MetricValueKind::Dollars => format_dollars(value.number, 2),
         MetricValueKind::Count => format!("{:.0}", value.number),
     };
     value
@@ -443,6 +452,18 @@ mod tests {
         text_groups, MacMenuBarIcon, MacMenuBarPresentation, TrayGauge, TrayGroup, TrayMetric,
     };
     use crate::service::UsageViewState;
+
+    #[test]
+    fn negative_dollar_values_put_the_sign_before_the_currency_symbol() {
+        let value = MetricValue {
+            number: -2.0,
+            kind: MetricValueKind::Dollars,
+            label: None,
+            estimated: false,
+        };
+        assert_eq!(super::format_tray_value(&value), "-$2");
+        assert_eq!(super::format_detail_value(&value), "-$2.00");
+    }
 
     #[test]
     fn bundled_tray_mark_decodes_at_the_expected_size() {

@@ -37,7 +37,7 @@ export function formatMetricNumber(
   if (kind === 'percent') return `${Math.round(Math.min(100, Math.max(0, value)))}%`;
   if (kind === 'dollars') {
     if (Math.abs(value) >= 1000 && style !== 'full') {
-      return `$${compactFormatter.format(value)}`;
+      return `${value < 0 ? '-' : ''}$${compactFormatter.format(Math.abs(value))}`;
     }
     return style === 'tray' ? wholeDollarFormatter.format(value) : currencyFormatter.format(value);
   }

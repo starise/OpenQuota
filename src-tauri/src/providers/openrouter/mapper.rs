@@ -29,7 +29,7 @@ pub fn map_credits(data: &serde_json::Map<String, Value>) -> CreditsMetrics {
         quota: total
             .filter(|total| *total > 0.0)
             .map(|total| dollars_quota("credits", "Credits", used, total)),
-        balance: total.map(|total| dollars_value("balance", "Balance", (total - used).max(0.0))),
+        balance: total.map(|total| dollars_value("balance", "Balance", total - used)),
     }
 }
 
@@ -128,6 +128,16 @@ mod tests {
         assert_eq!(quota.used_value, Some(178.20));
         assert_eq!(quota.limit_value, Some(277.47));
         assert!((mapped.balance.unwrap().values[0].number - 99.27).abs() < 0.001);
+    }
+
+    #[test]
+    fn overspent_credits_keep_the_negative_balance() {
+        let body = json!({"data":{"total_credits":10,"total_usage":12}});
+        let mapped = map_credits(data_object(&body).unwrap());
+        assert_eq!(mapped.balance.unwrap().values[0].number, -2.0);
+        let quota = mapped.quota.unwrap();
+        assert_eq!(quota.used_value, Some(12.0));
+        assert_eq!(quota.used_percent, 100.0);
     }
 
     #[test]
