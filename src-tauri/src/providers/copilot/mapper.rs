@@ -88,7 +88,7 @@ pub(super) fn map_usage(body: &Value) -> Result<CopilotMappedUsage, CopilotError
             return Ok(CopilotMappedUsage {
                 plan,
                 quotas,
-                value_metrics,
+                value_metrics: seat_credits_metric(snapshots).into_iter().collect(),
                 is_org_managed_seat: true,
             });
         }
@@ -229,6 +229,37 @@ fn snapshot_quota(
         unit,
         estimated: false,
         source_note: None,
+    })
+}
+
+/// Absolute credits consumed by this seat, reported without an entitlement.
+fn seat_credits_metric(snapshots: Option<&serde_json::Map<String, Value>>) -> Option<ValueMetric> {
+    let snapshots = snapshots?;
+    let credits = [
+        "premium_interactions",
+        "premium_requests",
+        "chat",
+        "completions",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        number(
+            snapshots
+                .get(key)
+                .and_then(Value::as_object)?
+                .get("credits_used"),
+        )
+    })?;
+    Some(ValueMetric {
+        id: "seatCredits".into(),
+        label: "Seat Credits".into(),
+        values: vec![MetricValue {
+            number: credits.max(0.0),
+            kind: MetricValueKind::Count,
+            label: Some("credits".into()),
+            estimated: false,
+        }],
+        expiries_at: Vec::new(),
     })
 }
 
@@ -489,6 +520,42 @@ mod tests {
         assert_eq!(quota(&mapped, "chat").used_percent, 9.0);
         assert_eq!(quota(&mapped, "completions").used_value, Some(11.0));
         assert!(!mapped.is_org_managed_seat);
+    }
+
+    #[test]
+    fn zero_entitlement_seat_keeps_its_absolute_credits_used_as_a_count() {
+        let mapped = map_usage(&json!({
+            "copilot_plan": "business",
+            "token_based_billing": true,
+            "quota_snapshots": {
+                "premium_interactions": {
+                    "entitlement": 0,
+                    "remaining": 0,
+                    "credits_used": 42.5
+                }
+            }
+        }))
+        .unwrap();
+
+        assert!(mapped.quotas.is_empty());
+        assert!(mapped.is_org_managed_seat);
+        assert_eq!(mapped.value_metrics.len(), 1);
+        let seat = &mapped.value_metrics[0];
+        assert_eq!(seat.id, "seatCredits");
+        assert_eq!(seat.values[0].number, 42.5);
+        assert_eq!(seat.values[0].kind, MetricValueKind::Count);
+        assert_eq!(seat.values[0].label.as_deref(), Some("credits"));
+    }
+
+    #[test]
+    fn credits_used_is_ignored_when_a_credit_window_already_reports_usage() {
+        let mut body = paid_body();
+        body["quota_snapshots"]["premium_interactions"]["credits_used"] = json!(177);
+        let mapped = map_usage(&body).unwrap();
+        assert!(mapped
+            .value_metrics
+            .iter()
+            .all(|metric| metric.id != "seatCredits"));
     }
 
     #[test]
