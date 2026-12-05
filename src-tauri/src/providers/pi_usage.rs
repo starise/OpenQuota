@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{hash_map::Entry, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -19,17 +19,29 @@ use super::{
     log_usage::{load_or_parse_log, parse_log_timestamp, LogCacheError},
 };
 
-const LOG_CACHE_SCHEMA_VERSION: u8 = 1;
+const LOG_CACHE_SCHEMA_VERSION: u8 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct PiUsageEvent {
     id: Option<String>,
+    session: PiSession,
     timestamp: DateTime<Utc>,
     card_id: String,
     model: String,
     carried_cost: Option<f64>,
     tokens: PiTokenBreakdown,
     reported_total_tokens: u64,
+}
+
+/// The session header of the file an event was read from. Pi entry IDs are short and only unique
+/// inside one session, so the header is what tells independent sessions from forks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct PiSession {
+    id: Option<String>,
+    started: Option<DateTime<Utc>>,
+    /// Set by `/fork`, `/clone` and `newSession({ parentSession })`; such a file starts with a
+    /// verbatim copy of the entries leading to the fork point.
+    is_fork: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,26 +164,85 @@ fn discover_files(directory: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// Reads every entry pi bills: assistant messages, `usage` entries, and the usage attached to
+/// `compaction` and `branch_summary` entries. The latter two carry no provider or model, so they
+/// are attributed to the model most recently active in the session (a model change or an
+/// assistant message), as pi itself resolves it.
 fn parse_jsonl(content: &str) -> Vec<PiUsageEvent> {
+    let mut active_model: Option<(String, String)> = None;
+    let session = content.lines().next().map(parse_header).unwrap_or_default();
     content
         .lines()
-        .filter(|line| line.contains("\"usage\""))
-        .filter_map(parse_line)
+        .filter(|line| line.contains("\"usage\"") || line.contains("\"model_change\""))
+        .filter_map(|line| parse_line(line, &session, &mut active_model))
         .collect()
 }
 
-fn parse_line(line: &str) -> Option<PiUsageEvent> {
+fn parse_header(line: &str) -> PiSession {
+    let Ok(object) = serde_json::from_str::<Value>(line) else {
+        return PiSession::default();
+    };
+    if object.get("type").and_then(Value::as_str) != Some("session") {
+        return PiSession::default();
+    }
+    PiSession {
+        id: object.get("id").and_then(Value::as_str).map(str::to_owned),
+        started: object
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_log_timestamp),
+        is_fork: object
+            .get("parentSession")
+            .and_then(Value::as_str)
+            .is_some_and(|parent| !parent.trim().is_empty()),
+    }
+}
+
+fn parse_line(
+    line: &str,
+    session: &PiSession,
+    active_model: &mut Option<(String, String)>,
+) -> Option<PiUsageEvent> {
     let object = serde_json::from_str::<Value>(line).ok()?;
-    if object.get("type").and_then(Value::as_str) != Some("message") {
+    let entry_type = object.get("type").and_then(Value::as_str)?;
+    if entry_type == "model_change" {
+        *active_model = text_pair(object.get("provider"), object.get("modelId"));
         return None;
     }
+    let (provider, model, usage) = match entry_type {
+        "message" => {
+            let message = object.get("message")?.as_object()?;
+            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                return None;
+            }
+            *active_model = text_pair(message.get("provider"), message.get("model"));
+            (
+                message.get("provider")?.as_str()?.to_owned(),
+                message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                message.get("usage")?.as_object()?,
+            )
+        }
+        "usage" => (
+            object.get("provider")?.as_str()?.to_owned(),
+            object
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            object.get("usage")?.as_object()?,
+        ),
+        "compaction" | "branch_summary" => {
+            let (provider, model) = active_model.clone()?;
+            (provider, model, object.get("usage")?.as_object()?)
+        }
+        _ => return None,
+    };
     let timestamp = parse_log_timestamp(object.get("timestamp")?.as_str()?)?;
-    let message = object.get("message")?.as_object()?;
-    if message.get("role").and_then(Value::as_str) != Some("assistant") {
-        return None;
-    }
-    let card_id = mapped_card(message.get("provider")?.as_str()?)?;
-    let usage = message.get("usage")?.as_object()?;
+    let card_id = mapped_card(&provider)?;
     let cache_write = unsigned_number(usage.get("cacheWrite")).unwrap_or_default();
     let cache_write_1h = unsigned_number(usage.get("cacheWrite1h")).unwrap_or_default();
     let carried_cost = usage
@@ -181,14 +252,10 @@ fn parse_line(line: &str) -> Option<PiUsageEvent> {
 
     Some(PiUsageEvent {
         id: object.get("id").and_then(Value::as_str).map(str::to_owned),
+        session: session.clone(),
         timestamp,
         card_id: card_id.to_owned(),
-        model: message
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default()
-            .to_owned(),
+        model: model.trim().to_owned(),
         carried_cost,
         tokens: PiTokenBreakdown {
             input: unsigned_number(usage.get("input")).unwrap_or_default(),
@@ -199,6 +266,16 @@ fn parse_line(line: &str) -> Option<PiUsageEvent> {
         },
         reported_total_tokens: unsigned_number(usage.get("totalTokens")).unwrap_or_default(),
     })
+}
+
+fn text_pair(first: Option<&Value>, second: Option<&Value>) -> Option<(String, String)> {
+    Some((
+        first?.as_str()?.to_owned(),
+        second
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+    ))
 }
 
 fn mapped_card(provider: &str) -> Option<&'static str> {
@@ -213,11 +290,32 @@ fn mapped_card(provider: &str) -> Option<&'static str> {
     }
 }
 
-fn deduplicate(events: Vec<PiUsageEvent>) -> Vec<PiUsageEvent> {
-    let mut seen = HashSet::new();
+/// Pi IDs are unique only within a session, so entries are keyed by session plus ID. The one
+/// legitimate repeat is a copy: a forked session starts with verbatim copies (same ID and
+/// timestamp) of the entries leading to the fork point, and a duplicated session file repeats
+/// its own session ID. Sessions are visited oldest first, so the original is the one kept; a
+/// fork whose source is missing keeps its entries.
+fn deduplicate(mut events: Vec<PiUsageEvent>) -> Vec<PiUsageEvent> {
+    events.sort_by_key(|event| event.session.started);
+    let mut seen: HashMap<(String, DateTime<Utc>), Option<String>> = HashMap::new();
     events
         .into_iter()
-        .filter(|event| event.id.as_ref().is_none_or(|id| seen.insert(id.clone())))
+        .filter(|event| {
+            let Some(id) = &event.id else {
+                return true;
+            };
+            match seen.entry((id.clone(), event.timestamp)) {
+                Entry::Vacant(slot) => {
+                    slot.insert(event.session.id.clone());
+                    true
+                }
+                Entry::Occupied(owner) => {
+                    let same_session =
+                        event.session.id.is_some() && *owner.get() == event.session.id;
+                    !(event.session.is_fork || same_session)
+                }
+            }
+        })
         .collect()
 }
 
@@ -314,7 +412,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        aggregate_into, deduplicate, mapped_card, parse_line, scan_directory_into,
+        aggregate_into, mapped_card, parse_jsonl, parse_line, scan_directory_into,
         sessions_directory,
     };
     use crate::{
@@ -351,6 +449,10 @@ mod tests {
         .to_string()
     }
 
+    fn parse_line_alone(line: &str) -> Option<super::PiUsageEvent> {
+        parse_line(line, &Default::default(), &mut None)
+    }
+
     fn pricing() -> ModelPricing {
         ModelPricing::new(
             PricingSupplement::default(),
@@ -381,7 +483,7 @@ mod tests {
 
     #[test]
     fn parser_maps_cards_splits_cache_and_accepts_numeric_strings() {
-        let event = parse_line(&line("one", "anthropic", "claude-model", "\"0.5\"")).unwrap();
+        let event = parse_line_alone(&line("one", "anthropic", "claude-model", "\"0.5\"")).unwrap();
         assert_eq!(event.card_id, "claude");
         assert_eq!(event.carried_cost, Some(0.5));
         assert_eq!(event.tokens.cache_write_5m, 18);
@@ -393,17 +495,17 @@ mod tests {
 
     #[test]
     fn parser_rejects_unmapped_and_non_assistant_messages() {
-        assert!(parse_line(&line("one", "nvidia-nim", "model", "1")).is_none());
+        assert!(parse_line_alone(&line("one", "nvidia-nim", "model", "1")).is_none());
         let user = r#"{"type":"message","timestamp":"2026-07-12T10:00:00Z","message":{"role":"user","provider":"anthropic","usage":{}}}"#;
-        assert!(parse_line(user).is_none());
+        assert!(parse_line_alone(user).is_none());
     }
 
     #[test]
     fn carried_cost_is_exact_zero_cost_is_priced_and_unknowns_are_reported() {
         let events = vec![
-            parse_line(&line("exact", "anthropic", "unknown-exact", "0.5")).unwrap(),
-            parse_line(&line("priced", "anthropic", "priced-model", "0")).unwrap(),
-            parse_line(&line("unknown", "anthropic", "missing-model", "0")).unwrap(),
+            parse_line_alone(&line("exact", "anthropic", "unknown-exact", "0.5")).unwrap(),
+            parse_line_alone(&line("priced", "anthropic", "priced-model", "0")).unwrap(),
+            parse_line_alone(&line("unknown", "anthropic", "missing-model", "0")).unwrap(),
         ];
         let mut accumulator = DailyUsageAccumulator::default();
         assert!(aggregate_into(
@@ -422,9 +524,81 @@ mod tests {
         assert_eq!(period.unknown_models, ["missing-model"]);
     }
 
+    const CACHE_WARM: &str = r#"{"type":"usage","id":"f6g7h8i9","parentId":"e5f6g7h8","timestamp":"2026-07-12T10:08:00.000Z","kind":"cache_warm","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":0,"output":0,"cacheRead":50000,"cacheWrite":0,"totalTokens":50000,"cost":{"input":0,"output":0,"cacheRead":0.015,"cacheWrite":0,"total":0.015}}}"#;
+
+    #[test]
+    fn usage_entries_are_counted_with_their_own_provider_and_model() {
+        let events = parse_jsonl(CACHE_WARM);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].card_id, "claude");
+        assert_eq!(events[0].model, "claude-sonnet-4-5");
+        assert_eq!(events[0].reported_total_tokens, 50_000);
+        assert_eq!(events[0].tokens.cache_read, 50_000);
+        assert_eq!(events[0].carried_cost, Some(0.015));
+
+        let mut accumulator = DailyUsageAccumulator::default();
+        assert!(aggregate_into(
+            events,
+            "claude",
+            chrono::NaiveDate::MIN,
+            now(),
+            &pricing(),
+            &mut accumulator,
+        ));
+        let period = accumulator.build(now(), "From pi").today.unwrap();
+        assert_eq!(period.tokens, 50_000);
+        assert!(!period.cost_estimated);
+        assert!((period.estimated_cost_usd.unwrap() - 0.015).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn summary_usage_is_attributed_to_the_model_active_in_the_session() {
+        let summary_usage = serde_json::json!({
+            "input": 1000, "output": 200, "cacheRead": 0, "cacheWrite": 0,
+            "totalTokens": 1200, "cost": {"total": 0.02}
+        });
+        let session = [
+            r#"{"type":"session","version":3,"id":"s","timestamp":"2026-07-12T09:00:00.000Z","cwd":"/p"}"#.to_owned(),
+            r#"{"type":"model_change","id":"m0000000","parentId":null,"timestamp":"2026-07-12T09:00:01.000Z","provider":"openai-codex","modelId":"gpt-model"}"#.to_owned(),
+            serde_json::json!({
+                "type": "compaction", "id": "c0000000", "parentId": "m0000000",
+                "timestamp": "2026-07-12T09:30:00.000Z", "summary": "s",
+                "firstKeptEntryId": "c0000000", "tokensBefore": 10, "usage": summary_usage
+            })
+            .to_string(),
+            line("a0000000", "anthropic", "claude-model", "0.5"),
+            serde_json::json!({
+                "type": "branch_summary", "id": "b0000000", "parentId": "a0000000",
+                "timestamp": "2026-07-12T10:30:00.000Z", "fromId": "a0000000",
+                "summary": "s", "usage": summary_usage
+            })
+            .to_string(),
+            r#"{"type":"compaction","id":"n0000000","parentId":null,"timestamp":"2026-07-12T10:31:00.000Z","summary":"s","firstKeptEntryId":"n0000000","tokensBefore":1}"#.to_owned(),
+        ]
+        .join("
+");
+
+        let events = parse_jsonl(&session);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].card_id, "codex");
+        assert_eq!(events[0].model, "gpt-model");
+        assert_eq!(events[0].reported_total_tokens, 1200);
+        assert_eq!(events[0].carried_cost, Some(0.02));
+        assert_eq!(events[2].card_id, "claude");
+        assert_eq!(events[2].model, "claude-model");
+        assert_eq!(events[2].id.as_deref(), Some("b0000000"));
+    }
+
+    #[test]
+    fn summary_usage_without_a_known_model_is_skipped() {
+        let compaction = r#"{"type":"compaction","id":"c0000000","parentId":null,"timestamp":"2026-07-12T09:30:00.000Z","summary":"s","firstKeptEntryId":"c0000000","tokensBefore":10,"usage":{"input":1,"output":1,"totalTokens":2}}"#;
+        assert!(parse_jsonl(compaction).is_empty());
+    }
+
     #[test]
     fn future_dated_events_do_not_contribute_usage() {
-        let mut event = parse_line(&line("future", "anthropic", "priced-model", "0.5")).unwrap();
+        let mut event =
+            parse_line_alone(&line("future", "anthropic", "priced-model", "0.5")).unwrap();
         event.timestamp = now() + chrono::Duration::seconds(1);
         let mut accumulator = DailyUsageAccumulator::default();
 
@@ -439,10 +613,124 @@ mod tests {
         assert!(accumulator.build(now(), "From pi").today.is_none());
     }
 
+    fn header(id: &str, started: &str, parent: Option<&str>) -> String {
+        let mut header = serde_json::json!({
+            "type": "session", "version": 3, "id": id, "timestamp": started, "cwd": "/p"
+        });
+        if let Some(parent) = parent {
+            header["parentSession"] = parent.into();
+        }
+        header.to_string()
+    }
+
+    fn scan_tokens(files: &[(&str, Vec<String>)]) -> u64 {
+        let directory = tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        for (name, lines) in files {
+            fs::write(
+                sessions.join(name),
+                lines.join(
+                    "
+",
+                ),
+            )
+            .unwrap();
+        }
+        let storage = Storage::open(&directory.path().join("cache.db")).unwrap();
+        let mut accumulator = DailyUsageAccumulator::default();
+        scan_directory_into(
+            &storage,
+            &sessions,
+            now(),
+            &pricing(),
+            "claude",
+            &mut accumulator,
+        )
+        .unwrap();
+        accumulator
+            .build(now(), "From pi")
+            .today
+            .map_or(0, |period| period.tokens)
+    }
+
     #[test]
-    fn repeated_message_ids_are_counted_once_across_files() {
-        let event = parse_line(&line("duplicate", "anthropic", "model", "0.5")).unwrap();
-        assert_eq!(deduplicate(vec![event.clone(), event]).len(), 1);
+    fn independent_sessions_sharing_an_entry_id_both_count() {
+        let entry = line("deadbeef", "anthropic", "model", "0.5");
+        let tokens = scan_tokens(&[
+            (
+                "a.jsonl",
+                vec![
+                    header("one", "2026-07-12T09:00:00.000Z", None),
+                    entry.clone(),
+                ],
+            ),
+            (
+                "b.jsonl",
+                vec![header("two", "2026-07-12T09:30:00.000Z", None), entry],
+            ),
+        ]);
+        assert_eq!(tokens, 404);
+    }
+
+    #[test]
+    fn entries_copied_into_a_fork_are_counted_once() {
+        let copied = line("deadbeef", "anthropic", "model", "0.5");
+        let own = line("cafef00d", "anthropic", "model", "0.5");
+        let tokens = scan_tokens(&[
+            (
+                "parent.jsonl",
+                vec![
+                    header("one", "2026-07-12T09:00:00.000Z", None),
+                    copied.clone(),
+                ],
+            ),
+            (
+                "fork.jsonl",
+                vec![
+                    header(
+                        "two",
+                        "2026-07-12T09:30:00.000Z",
+                        Some("/sessions/parent.jsonl"),
+                    ),
+                    copied.clone(),
+                    own,
+                ],
+            ),
+            (
+                "grandchild.jsonl",
+                vec![
+                    header(
+                        "three",
+                        "2026-07-12T09:45:00.000Z",
+                        Some("/sessions/fork.jsonl"),
+                    ),
+                    copied,
+                ],
+            ),
+        ]);
+        assert_eq!(tokens, 404);
+    }
+
+    #[test]
+    fn a_fork_is_counted_when_its_parent_file_is_gone() {
+        let copied = line("deadbeef", "anthropic", "model", "0.5");
+        let tokens = scan_tokens(&[(
+            "fork.jsonl",
+            vec![
+                header("two", "2026-07-12T09:30:00.000Z", Some("/gone.jsonl")),
+                copied,
+            ],
+        )]);
+        assert_eq!(tokens, 202);
+    }
+
+    #[test]
+    fn a_duplicated_session_file_is_counted_once() {
+        let entry = line("deadbeef", "anthropic", "model", "0.5");
+        let lines = vec![header("one", "2026-07-12T09:00:00.000Z", None), entry];
+        let tokens = scan_tokens(&[("a.jsonl", lines.clone()), ("backup.jsonl", lines)]);
+        assert_eq!(tokens, 202);
     }
 
     #[test]
