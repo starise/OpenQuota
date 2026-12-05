@@ -21,8 +21,13 @@ it in **Customize** in OpenQuota. Saved keys are stored in the operating system'
 OpenQuota also checks `KIMI_API_KEY` and `~/.config/openquota/kimi.json`; a key saved in the app
 takes priority.
 
-This provider uses the Kimi Code endpoint, `https://api.kimi.com/coding/v1`. Kimi Code keys are not
+This provider uses the Kimi Code endpoint, `/coding/v1/usages`. Kimi Code keys are not
 interchangeable with Kimi Open Platform keys.
+
+Both international and mainland China accounts are supported without any setting. OpenQuota tries
+the international host (`api.kimi.ai`) first and, if it rejects the key, retries once on the China
+host (`api.kimi.com`). The host that accepts a key is remembered until OpenQuota restarts. A key
+rejected by both hosts is reported as invalid.
 
 ## Troubleshooting
 
