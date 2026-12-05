@@ -369,18 +369,25 @@ fn value_metric(
     })
 }
 
-fn format_dollars(number: f64, decimals: usize) -> String {
+/// Formats a provider-reported amount in its own currency, USD when none is given.
+fn format_money(number: f64, decimals: usize, currency: Option<&str>) -> String {
+    let symbol = match currency.unwrap_or("USD") {
+        "USD" => "$".to_owned(),
+        "EUR" => "€".to_owned(),
+        "GBP" => "£".to_owned(),
+        code => format!("{code} "),
+    };
     let text = format!("{:.decimals$}", number.abs());
     if number < 0.0 && text.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
-        format!("-${text}")
+        format!("-{symbol}{text}")
     } else {
-        format!("${text}")
+        format!("{symbol}{text}")
     }
 }
 
 fn format_tray_value(value: &MetricValue) -> String {
     let number = match value.kind {
-        MetricValueKind::Dollars => format_dollars(value.number, 0),
+        MetricValueKind::Dollars => format_money(value.number, 0, value.currency.as_deref()),
         MetricValueKind::Count => format_tokens(value.number.max(0.0) as u64),
     };
     value
@@ -392,7 +399,7 @@ fn format_tray_value(value: &MetricValue) -> String {
 
 fn format_detail_value(value: &MetricValue) -> String {
     let number = match value.kind {
-        MetricValueKind::Dollars => format_dollars(value.number, 2),
+        MetricValueKind::Dollars => format_money(value.number, 2, value.currency.as_deref()),
         MetricValueKind::Count => format!("{:.0}", value.number),
     };
     value
@@ -460,9 +467,34 @@ mod tests {
             kind: MetricValueKind::Dollars,
             label: None,
             estimated: false,
+            currency: None,
         };
         assert_eq!(super::format_tray_value(&value), "-$2");
         assert_eq!(super::format_detail_value(&value), "-$2.00");
+    }
+
+    #[test]
+    fn provider_amounts_use_their_reported_currency() {
+        let value = |number: f64, currency: &str| MetricValue {
+            number,
+            kind: MetricValueKind::Dollars,
+            label: Some("spent".into()),
+            estimated: false,
+            currency: Some(currency.into()),
+        };
+        assert_eq!(super::format_tray_value(&value(12.4, "EUR")), "€12 spent");
+        assert_eq!(
+            super::format_detail_value(&value(-12.5, "EUR")),
+            "-€12.50 spent"
+        );
+        assert_eq!(
+            super::format_detail_value(&value(3.0, "USD")),
+            "$3.00 spent"
+        );
+        assert_eq!(
+            super::format_detail_value(&value(3.0, "CHF")),
+            "CHF 3.00 spent"
+        );
     }
 
     #[test]
@@ -615,6 +647,7 @@ mod tests {
                     unit: None,
                     estimated: false,
                     source_note: None,
+                    currency: None,
                 },
                 QuotaWindow {
                     id: "weekly".into(),
@@ -628,6 +661,7 @@ mod tests {
                     unit: None,
                     estimated: false,
                     source_note: None,
+                    currency: None,
                 },
             ],
             value_metrics: Vec::new(),
@@ -709,6 +743,7 @@ mod tests {
                 unit: Some("searches".into()),
                 estimated: false,
                 source_note: None,
+                currency: None,
             }],
             value_metrics: Vec::new(),
             status_metrics: Vec::new(),
@@ -811,12 +846,14 @@ mod tests {
                         kind: MetricValueKind::Dollars,
                         label: None,
                         estimated: true,
+                        currency: None,
                     },
                     MetricValue {
                         number: 821.0,
                         kind: MetricValueKind::Count,
                         label: Some("credits".into()),
                         estimated: false,
+                        currency: None,
                     },
                 ],
                 expiries_at: Vec::new(),

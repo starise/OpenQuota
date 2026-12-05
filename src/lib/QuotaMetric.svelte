@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import { formatCurrencyAmount } from './metricFormat';
   import {
     formatLimit,
     formatReset,
@@ -34,6 +35,7 @@
   }: Props = $props();
   const used = $derived(Math.min(100, Math.max(0, quota.usedPercent)));
   const remaining = $derived(Math.max(0, 100 - used));
+  const money = (value: number) => formatCurrencyAmount(value, quota.currency);
   const countUnit = $derived(quota.unit?.trim() || 'requests');
   const estimateNote = $derived(
     quota.sourceNote?.trim() || 'Estimated from local usage data and may differ from billed usage.',
@@ -46,9 +48,9 @@
     }
     if (quota.format === 'dollars' && quota.usedValue !== null) {
       if (usageDisplay === 'left' && quota.limitValue !== null) {
-        return `$${Math.max(0, quota.limitValue - quota.usedValue).toFixed(2)} left`;
+        return `${money(Math.max(0, quota.limitValue - quota.usedValue))} left`;
       }
-      return `$${quota.usedValue.toFixed(2)} spent`;
+      return `${money(quota.usedValue)} spent`;
     }
     return `${(usageDisplay === 'used' ? used : remaining).toFixed(0)}% ${usageDisplay}`;
   });
@@ -59,9 +61,9 @@
       return `${opposite.toFixed(0)} ${countUnit} ${usageDisplay === 'left' ? 'used' : 'left'}`;
     }
     if (quota.format === 'dollars' && quota.usedValue !== null) {
-      if (usageDisplay === 'left') return `$${quota.usedValue.toFixed(2)} spent`;
+      if (usageDisplay === 'left') return `${money(quota.usedValue)} spent`;
       if (quota.limitValue !== null)
-        return `$${Math.max(0, quota.limitValue - quota.usedValue).toFixed(2)} left`;
+        return `${money(Math.max(0, quota.limitValue - quota.usedValue))} left`;
       return null;
     }
     return usageDisplay === 'left' ? `${used.toFixed(0)}% used` : `${remaining.toFixed(0)}% left`;

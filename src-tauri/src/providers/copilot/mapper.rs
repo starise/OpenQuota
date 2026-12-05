@@ -155,6 +155,7 @@ pub(super) fn map_org_usage(body: &Value) -> Option<Vec<ValueMetric>> {
                     kind: MetricValueKind::Count,
                     label: Some("credits".into()),
                     estimated: false,
+                    currency: None,
                 }],
                 expiries_at: Vec::new(),
                 resets: Vec::new(),
@@ -167,6 +168,7 @@ pub(super) fn map_org_usage(body: &Value) -> Option<Vec<ValueMetric>> {
                     kind: MetricValueKind::Dollars,
                     label: None,
                     estimated: false,
+                    currency: None,
                 }],
                 expiries_at: Vec::new(),
                 resets: Vec::new(),
@@ -231,6 +233,7 @@ fn snapshot_quota(
         unit,
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 
@@ -260,6 +263,7 @@ fn seat_credits_metric(snapshots: Option<&serde_json::Map<String, Value>>) -> Op
             kind: MetricValueKind::Count,
             label: Some("credits".into()),
             estimated: false,
+            currency: None,
         }],
         expiries_at: Vec::new(),
         resets: Vec::new(),
@@ -282,6 +286,7 @@ fn overage_metric(value: &Value) -> Option<ValueMetric> {
             kind: MetricValueKind::Count,
             label: Some("credits".into()),
             estimated: false,
+            currency: None,
         }],
         expiries_at: Vec::new(),
         resets: Vec::new(),
@@ -311,6 +316,7 @@ fn legacy_quota(
         unit: Some(unit.into()),
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 

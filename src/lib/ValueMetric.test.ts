@@ -34,6 +34,26 @@ describe('ValueMetric', () => {
     );
   });
 
+  it('renders provider amounts in their reported currency', () => {
+    render(ValueMetric, {
+      providerId: 'claude',
+      label: 'Extra Usage',
+      metric: {
+        id: 'extra',
+        label: 'Extra Usage',
+        values: [
+          { number: 12.5, kind: 'dollars', label: 'spent', estimated: false, currency: 'EUR' },
+        ],
+        expiriesAt: [],
+      },
+      now: Date.parse('2026-02-20T16:00:00Z'),
+      resetDisplay: 'countdown',
+      timeFormat: 'twentyFourHour',
+    });
+
+    expect(screen.getByText('€12.50 spent')).toBeInTheDocument();
+  });
+
   it('marks only value rows that contain an estimated value', () => {
     render(ValueMetric, {
       providerId: 'codex',

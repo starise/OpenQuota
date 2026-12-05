@@ -142,4 +142,18 @@ describe('quota pacing presentation', () => {
       'Estimated from local records.',
     );
   });
+
+  it('shows provider amounts in their reported currency', () => {
+    show({
+      ...quota(25),
+      format: 'dollars',
+      usedValue: 12.5,
+      limitValue: 50,
+      currency: 'EUR',
+    });
+    expect(screen.getByRole('button', { name: '€37.50 left' })).toHaveAttribute(
+      'data-tooltip',
+      '€12.50 spent',
+    );
+  });
 });

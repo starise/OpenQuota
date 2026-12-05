@@ -152,6 +152,7 @@ fn percent_quota(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 
@@ -178,6 +179,7 @@ fn mcp_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindow, ZaiE
         unit: Some("calls".into()),
         estimated: false,
         source_note: None,
+        currency: None,
     })
 }
 

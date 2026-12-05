@@ -74,6 +74,7 @@ pub fn map_usage(
                         .floor(),
                 );
                 let used = used_minor / minor_units;
+                let currency = extra.get("currency").and_then(currency_code);
                 let limit = extra
                     .get("monthly_limit")
                     .and_then(number)
@@ -92,6 +93,7 @@ pub fn map_usage(
                         unit: None,
                         estimated: false,
                         source_note: None,
+                        currency,
                     });
                 } else if used > 0.0 {
                     value_metrics.push(ValueMetric {
@@ -102,6 +104,7 @@ pub fn map_usage(
                             kind: MetricValueKind::Dollars,
                             label: Some("spent".into()),
                             estimated: false,
+                            currency,
                         }],
                         expiries_at: Vec::new(),
                         resets: Vec::new(),
@@ -175,7 +178,15 @@ fn append_percent(
         unit: None,
         estimated: false,
         source_note: None,
+        currency: None,
     });
+}
+
+/// An ISO 4217 code such as `EUR`; anything else is ignored so the amount stays in dollars.
+fn currency_code(value: &Value) -> Option<String> {
+    let code = value.as_str()?.trim();
+    (code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .then(|| code.to_ascii_uppercase())
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -322,6 +333,57 @@ mod tests {
         let mapped = map_usage(StatusCode::OK, &body, &ClaudeOAuth::default()).unwrap();
         assert_eq!(mapped.quotas[0].used_value, Some(1250.0));
         assert_eq!(mapped.quotas[0].limit_value, Some(5000.0));
+    }
+
+    #[test]
+    fn extra_usage_keeps_the_reported_currency() {
+        let capped = serde_json::json!({
+            "extra_usage": {
+                "is_enabled": true,
+                "used_credits": 1250,
+                "monthly_limit": 5000,
+                "currency": "eur",
+                "decimal_places": 2
+            }
+        });
+        let mapped = map_usage(StatusCode::OK, &capped, &ClaudeOAuth::default()).unwrap();
+        assert_eq!(mapped.quotas[0].currency.as_deref(), Some("EUR"));
+        assert_eq!(mapped.quotas[0].used_value, Some(12.5));
+
+        let uncapped = serde_json::json!({
+            "extra_usage": {
+                "is_enabled": true,
+                "used_credits": 1250,
+                "monthly_limit": null,
+                "currency": "EUR"
+            }
+        });
+        let mapped = map_usage(StatusCode::OK, &uncapped, &ClaudeOAuth::default()).unwrap();
+        assert_eq!(
+            mapped.value_metrics[0].values[0].currency.as_deref(),
+            Some("EUR")
+        );
+    }
+
+    #[test]
+    fn extra_usage_without_a_valid_currency_stays_in_dollars() {
+        for currency in [
+            serde_json::Value::Null,
+            "".into(),
+            "euro".into(),
+            978.into(),
+        ] {
+            let body = serde_json::json!({
+                "extra_usage": {
+                    "is_enabled": true,
+                    "used_credits": 1250,
+                    "monthly_limit": 5000,
+                    "currency": currency
+                }
+            });
+            let mapped = map_usage(StatusCode::OK, &body, &ClaudeOAuth::default()).unwrap();
+            assert_eq!(mapped.quotas[0].currency, None);
+        }
     }
 
     #[test]

@@ -164,6 +164,7 @@ impl ResetGrantStatus {
                 kind: MetricValueKind::Count,
                 label: Some("available".into()),
                 estimated: false,
+                currency: None,
             }],
             expiries_at,
             resets,

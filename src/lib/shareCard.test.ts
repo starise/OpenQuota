@@ -179,6 +179,28 @@ describe('share card layout', () => {
     expect(rows[0]).toMatchObject({ kind: 'quota', reading: '75 searches left' });
   });
 
+  it('keeps the provider currency in exported amount rows', () => {
+    const snapshot = structuredClone(required(codexState.snapshot));
+    snapshot.quotas[0] = {
+      ...snapshot.quotas[0],
+      format: 'dollars',
+      usedPercent: 25,
+      usedValue: 12.5,
+      limitValue: 50,
+      currency: 'EUR',
+    };
+
+    const rows = buildProviderShareRows(
+      'codex',
+      snapshot,
+      settingsState.settings.providers[0],
+      settingsState.settings,
+      Date.now(),
+    );
+
+    expect(rows[0]).toMatchObject({ kind: 'quota', reading: '€37.50 left' });
+  });
+
   it('omits pacing copy for an unused non-session quota', () => {
     const now = Date.parse('2026-08-12T12:00:00Z');
     const snapshot = structuredClone(required(codexState.snapshot));

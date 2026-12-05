@@ -1070,6 +1070,7 @@ mod tests {
             unit: None,
             estimated: false,
             source_note: None,
+            currency: None,
         });
         assert!(validate_snapshot(&registry, "contract", unknown_source).is_err());
     }
@@ -1119,6 +1120,7 @@ mod tests {
             unit: Some("searches".into()),
             estimated: false,
             source_note: None,
+            currency: None,
         });
         snapshot.status_metrics.push(StatusMetric {
             id: "extra".into(),

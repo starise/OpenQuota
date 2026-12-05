@@ -49,6 +49,9 @@ pub struct QuotaWindow {
     pub estimated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_note: Option<String>,
+    /// ISO 4217 code of a provider-reported amount; absent means USD. Only used for formatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +70,9 @@ pub struct MetricValue {
     pub label: Option<String>,
     #[serde(default)]
     pub estimated: bool,
+    /// ISO 4217 code of a provider-reported amount; absent means USD. Only used for formatting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -794,10 +800,33 @@ pub struct SettingsViewState {
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiKeyMutationOutcome, ApiKeyStatus, AppSettings, LogLevel, ProviderApiKeyState,
-        ProviderErrorKind, ProviderLink, ProviderSnapshot, ProviderViewState, UsagePeriod,
-        WindowMode,
+        ApiKeyMutationOutcome, ApiKeyStatus, AppSettings, LogLevel, MetricValue,
+        ProviderApiKeyState, ProviderErrorKind, ProviderLink, ProviderSnapshot, ProviderViewState,
+        QuotaWindow, UsagePeriod, WindowMode,
     };
+
+    #[test]
+    fn amounts_without_a_currency_keep_their_cached_shape() {
+        let quota = serde_json::json!({
+            "id": "extra",
+            "label": "Extra Usage",
+            "usedPercent": 25.0,
+            "resetsAt": null,
+            "periodSeconds": 0,
+            "format": "dollars",
+            "usedValue": 12.5,
+            "limitValue": 50.0,
+            "estimated": false
+        });
+        let window: QuotaWindow = serde_json::from_value(quota.clone()).unwrap();
+        assert_eq!(window.currency, None);
+        assert_eq!(serde_json::to_value(&window).unwrap(), quota);
+
+        let value = serde_json::json!({"number": 4.0, "kind": "dollars", "estimated": false});
+        let metric: MetricValue = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(metric.currency, None);
+        assert_eq!(serde_json::to_value(&metric).unwrap(), value);
+    }
 
     #[test]
     fn older_settings_default_new_update_state_fields() {
