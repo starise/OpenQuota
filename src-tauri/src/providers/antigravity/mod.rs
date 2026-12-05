@@ -66,6 +66,16 @@ pub(crate) fn definition() -> ProviderDefinition {
                 "W",
             ),
             MetricDefinition::quota(
+                "antigravity.argonWeekly",
+                "Gemini 4 Weekly",
+                "argonWeekly",
+                false,
+                true,
+                MetricSection::OnDemand,
+                false,
+                "G4",
+            ),
+            MetricDefinition::quota(
                 "antigravity.claude",
                 "Claude",
                 "claude",
@@ -408,6 +418,15 @@ fn credential_failure(
 }
 
 fn remote_plan(value: &Value) -> Option<String> {
+    let tier = match value.pointer("/paidTier/id").and_then(Value::as_str) {
+        Some("g1-pro-tier") => Some("Pro"),
+        Some("g1-ultra-tier") => Some("Ultra"),
+        Some("g1-ultra-lite-tier") => Some("Ultra Lite"),
+        _ => None,
+    };
+    if let Some(tier) = tier {
+        return Some(tier.into());
+    }
     let raw = value
         .pointer("/paidTier/name")
         .or_else(|| value.pointer("/currentTier/name"))
@@ -492,7 +511,7 @@ mod tests {
 
     use super::{
         access_token_candidates, auth::AntigravityToken, credential_failure, has_refresh_source,
-        should_refresh_access_token, AntigravityError, AntigravityProvider,
+        remote_plan, should_refresh_access_token, AntigravityError, AntigravityProvider,
     };
 
     pub(super) fn provider_at(directory: &Path) -> AntigravityProvider {
@@ -589,5 +608,25 @@ mod tests {
             false
         }));
         assert!(!discovery_called.get());
+    }
+
+    #[test]
+    fn paid_tier_id_distinguishes_ultra_lite_from_ultra() {
+        let plan = |id: &str, name: &str| {
+            remote_plan(&serde_json::json!({"paidTier": {"id": id, "name": name}}))
+        };
+        assert_eq!(
+            plan("g1-ultra-lite-tier", "Google AI Ultra Lite").as_deref(),
+            Some("Ultra Lite")
+        );
+        assert_eq!(
+            plan("g1-ultra-tier", "Google AI Ultra").as_deref(),
+            Some("Ultra")
+        );
+        assert_eq!(plan("g1-pro-tier", "Google AI Pro").as_deref(), Some("Pro"));
+        assert_eq!(
+            plan("unknown-tier", "Google AI Ultra").as_deref(),
+            Some("Ultra")
+        );
     }
 }
