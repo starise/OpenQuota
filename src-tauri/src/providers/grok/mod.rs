@@ -3,7 +3,10 @@ mod client;
 mod local_usage;
 mod mapper;
 
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
@@ -27,6 +30,25 @@ use self::{
 };
 
 use super::{ProviderError, UsageProvider};
+
+/// Directory of the Grok CLI profile: `GROK_HOME` when set, otherwise `~/.grok`.
+fn grok_home(home: &Path, configured_home: Option<&str>) -> PathBuf {
+    configured_home
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".grok"))
+}
+
+fn resolved_grok_home() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let configured = std::env::var("GROK_HOME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    grok_home(&home, configured.as_deref())
+}
 
 pub(crate) fn definition() -> ProviderDefinition {
     ProviderDefinition {
