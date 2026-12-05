@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::{
     models::{
         ApiKeyStatus, MetricDefinition, MetricSection, ProviderDefinition, ProviderErrorKind,
-        ProviderLink, ProviderSnapshot, UsageHistory,
+        ProviderLink, ProviderNotice, ProviderNoticeTone, ProviderSnapshot, UsageHistory,
     },
     providers::api_key::ApiKeyStore,
 };
@@ -191,7 +191,7 @@ impl OpenRouterProvider {
                 quotas,
                 value_metrics: values,
                 status_metrics: Vec::new(),
-                notices: Vec::new(),
+                notices: management_key_notice(&credits, &key).into_iter().collect(),
                 usage: UsageHistory::default(),
                 warnings: Vec::new(),
                 refreshed_at: Utc::now(),
@@ -255,12 +255,13 @@ impl UsageProvider for OpenRouterProvider {
 enum EndpointOutcome {
     Success(serde_json::Map<String, serde_json::Value>),
     AuthFailure,
+    Forbidden,
     Failed(OpenRouterError),
 }
 
 impl EndpointOutcome {
     fn is_auth_failure(&self) -> bool {
-        matches!(self, Self::AuthFailure)
+        matches!(self, Self::AuthFailure | Self::Forbidden)
     }
 
     fn error(&self) -> Option<OpenRouterError> {
@@ -274,9 +275,24 @@ impl EndpointOutcome {
             Self::Failed(OpenRouterError::RequestFailed(status)) => {
                 Some(OpenRouterError::RequestFailed(*status))
             }
-            Self::Success(_) | Self::AuthFailure | Self::Failed(_) => None,
+            Self::Success(_) | Self::AuthFailure | Self::Forbidden | Self::Failed(_) => None,
         }
     }
+}
+
+fn management_key_notice(
+    credits: &EndpointOutcome,
+    key: &EndpointOutcome,
+) -> Option<ProviderNotice> {
+    (matches!(credits, EndpointOutcome::Forbidden) && matches!(key, EndpointOutcome::Success(_)))
+        .then(|| ProviderNotice {
+            id: "managementKeyRequired".into(),
+            title: "Account balance unavailable".into(),
+            message: "OpenRouter only shares credits and balance with a management key. \
+                      Showing spend for this key only."
+                .into(),
+            tone: ProviderNoticeTone::Info,
+        })
 }
 
 fn classify(response: Result<EndpointResponse, OpenRouterError>) -> EndpointOutcome {
@@ -284,10 +300,10 @@ fn classify(response: Result<EndpointResponse, OpenRouterError>) -> EndpointOutc
         Ok(response) => response,
         Err(error) => return EndpointOutcome::Failed(error),
     };
-    if matches!(
-        response.status,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
+    if response.status == StatusCode::FORBIDDEN {
+        return EndpointOutcome::Forbidden;
+    }
+    if response.status == StatusCode::UNAUTHORIZED {
         return EndpointOutcome::AuthFailure;
     }
     if !response.status.is_success() {
@@ -308,7 +324,7 @@ mod tests {
     };
 
     use crate::{
-        models::{ApiKeyStatus, ProviderErrorKind},
+        models::{ApiKeyStatus, ProviderErrorKind, ProviderNoticeTone},
         providers::{
             api_key::{ApiKeyStore, EnvironmentReader, SecretBackend, SecretBytes},
             test_http, UsageProvider,
@@ -425,6 +441,49 @@ mod tests {
             .value_metrics
             .iter()
             .any(|metric| metric.id == "balance"));
+    }
+
+    #[test]
+    fn forbidden_credits_explain_that_a_management_key_is_needed() {
+        let snapshot = provider(
+            Some("secret"),
+            403,
+            "{}",
+            200,
+            r#"{"data":{"is_free_tier":false,"usage_daily":0.5}}"#,
+        )
+        .refresh()
+        .unwrap();
+        assert_eq!(snapshot.notices.len(), 1);
+        let notice = &snapshot.notices[0];
+        assert_eq!(notice.id, "managementKeyRequired");
+        assert!(notice.message.contains("management key"));
+        assert_eq!(notice.tone, ProviderNoticeTone::Info);
+    }
+
+    #[test]
+    fn credits_without_a_403_publish_no_notice() {
+        let snapshot = provider(
+            Some("secret"),
+            200,
+            include_str!("fixtures/credits.json"),
+            200,
+            include_str!("fixtures/key.json"),
+        )
+        .refresh()
+        .unwrap();
+        assert!(snapshot.notices.is_empty());
+
+        let unauthorized = provider(
+            Some("secret"),
+            401,
+            "{}",
+            200,
+            r#"{"data":{"usage_daily":0.5}}"#,
+        )
+        .refresh()
+        .unwrap();
+        assert!(unauthorized.notices.is_empty());
     }
 
     #[test]
