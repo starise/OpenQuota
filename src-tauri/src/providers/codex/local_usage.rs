@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 
 use crate::{
     models::UsageHistory,
-    pricing::{ModelPricing, ModelRates, RateTier, TokenBreakdown},
+    pricing::{ModelPricing, ModelRates, TokenBreakdown},
     storage::Storage,
 };
 
@@ -550,14 +550,6 @@ fn estimate_cost(event: &TokenEvent, pricing: &ModelPricing) -> Option<f64> {
 }
 
 fn codex_cost(mut rates: ModelRates, event: &TokenEvent, model: &str, fast_tier: bool) -> f64 {
-    if let Some((input, output, cache_read)) = codex_long_context_rates(model) {
-        rates.tiers = vec![RateTier {
-            input_per_million: Some(input),
-            output_per_million: Some(output),
-            cache_read_per_million: Some(cache_read),
-            ..RateTier::new(272_000)
-        }];
-    }
     if codex_model_has_no_cache_discount(model) || !rates.cache_read_is_explicit {
         rates.without_cache_discount();
     }
@@ -585,19 +577,6 @@ fn codex_priority_multiplier(model: &str, rates: &ModelRates) -> f64 {
 
 fn codex_model_has_no_cache_discount(model: &str) -> bool {
     matches!(dated_base_model(model), "gpt-5.4-pro" | "gpt-5.5-pro")
-}
-
-fn codex_long_context_rates(model: &str) -> Option<(f64, f64, f64)> {
-    match dated_base_model(model) {
-        "gpt-5.4" => Some((5.0, 22.5, 0.5)),
-        "gpt-5.4-pro" => Some((60.0, 270.0, 60.0)),
-        "gpt-5.5" => Some((10.0, 45.0, 1.0)),
-        "gpt-5.5-pro" => Some((60.0, 270.0, 60.0)),
-        "gpt-5.6-sol" => Some((10.0, 45.0, 1.0)),
-        "gpt-5.6-terra" => Some((4.0, 18.0, 0.4)),
-        "gpt-5.6-luna" => Some((0.4, 1.8, 0.04)),
-        _ => None,
-    }
 }
 
 fn dated_base_model(model: &str) -> &str {
@@ -631,12 +610,13 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        aggregate, codex_homes, codex_long_context_rates, codex_priority_multiplier,
-        discover_session_files, estimate_cost, parse_jsonl, scan_codex_events, TokenEvent,
+        aggregate, codex_homes, codex_priority_multiplier, discover_session_files, estimate_cost,
+        parse_jsonl, scan_codex_events, TokenEvent,
     };
     use crate::{
         pricing::{
             test_bundled_pricing, ModelPricing, ModelRates, PricingCatalog, PricingSupplement,
+            RateTier,
         },
         providers::log_usage::LogFileFingerprint,
         storage::Storage,
@@ -1129,25 +1109,57 @@ mod tests {
         assert_eq!(estimate_cost(&event, &pricing), Some(0.2));
     }
 
-    #[test]
-    fn codex_long_context_rates_start_above_272k_prompt_tokens() {
-        let pricing = ModelPricing::new(
+    /// Rates as the catalogs publish them: base input, output and cache read, then the tier
+    /// above 272,000 prompt tokens. A missing cache read means the model has no cache discount.
+    fn catalog_rates(
+        base: (f64, f64, Option<f64>),
+        long_context: Option<(f64, f64, Option<f64>)>,
+    ) -> ModelRates {
+        let mut rates = ModelRates::new(base.0, base.1);
+        rates.cache_read_per_million = base.2.unwrap_or(base.0 * 0.1);
+        rates.cache_read_is_explicit = base.2.is_some();
+        rates.with_tiers(long_context.map(|(input, output, cache_read)| RateTier {
+            input_per_million: Some(input),
+            output_per_million: Some(output),
+            cache_read_per_million: cache_read,
+            ..RateTier::new(272_000)
+        }))
+    }
+
+    fn catalog_pricing(model: &str, rates: ModelRates) -> ModelPricing {
+        ModelPricing::new(
             PricingSupplement::default(),
             PricingCatalog {
-                entries: HashMap::from([("gpt-5.4".into(), ModelRates::new(2.5, 15.0))]),
+                entries: HashMap::from([(model.into(), rates)]),
                 retrieved_at: None,
             },
             PricingCatalog::default(),
+        )
+    }
+
+    fn prompt_event(model: &str, input: u64, cached: u64) -> TokenEvent {
+        TokenEvent {
+            timestamp: Utc::now(),
+            model: model.into(),
+            input,
+            cached,
+            output: 10_000,
+            reasoning: 0,
+            total: input + 10_000,
+            is_fast: false,
+        }
+    }
+
+    #[test]
+    fn codex_long_context_rates_start_above_272k_prompt_tokens() {
+        let pricing = catalog_pricing(
+            "gpt-5.4",
+            catalog_rates((2.5, 15.0, Some(0.25)), Some((5.0, 22.5, Some(0.5)))),
         );
         let event = |input| TokenEvent {
-            timestamp: Utc::now(),
-            model: "gpt-5.4".into(),
-            input,
-            cached: 0,
             output: 0,
-            reasoning: 0,
             total: input,
-            is_fast: false,
+            ..prompt_event("gpt-5.4", input, 0)
         };
 
         assert!((estimate_cost(&event(272_000), &pricing).unwrap() - 0.68).abs() < 0.000_001);
@@ -1155,23 +1167,58 @@ mod tests {
     }
 
     #[test]
-    fn codex_long_context_rate_matrix_matches_supported_model_families() {
-        for (model, expected) in [
-            ("gpt-5.4", (5.0, 22.5, 0.5)),
-            ("gpt-5.4-pro", (60.0, 270.0, 60.0)),
-            ("gpt-5.5", (10.0, 45.0, 1.0)),
-            ("gpt-5.5-pro", (60.0, 270.0, 60.0)),
-            ("gpt-5.6-sol", (10.0, 45.0, 1.0)),
-            ("gpt-5.6-terra", (4.0, 18.0, 0.4)),
-            ("gpt-5.6-luna", (0.4, 1.8, 0.04)),
+    fn codex_long_context_prices_come_from_catalog_tiers() {
+        // LiteLLM and models.dev rates per million tokens; the pro models publish no cache read.
+        for (model, base, long_context) in [
+            ("gpt-5.4", (2.5, 15.0, Some(0.25)), (5.0, 22.5, Some(0.5))),
+            ("gpt-5.4-pro", (30.0, 180.0, None), (60.0, 270.0, None)),
+            ("gpt-5.5", (5.0, 30.0, Some(0.5)), (10.0, 45.0, Some(1.0))),
+            ("gpt-5.5-pro", (30.0, 180.0, None), (60.0, 270.0, None)),
+            (
+                "gpt-5.6-sol",
+                (5.0, 30.0, Some(0.5)),
+                (10.0, 45.0, Some(1.0)),
+            ),
+            (
+                "gpt-5.6-terra",
+                (2.0, 12.0, Some(0.2)),
+                (4.0, 18.0, Some(0.4)),
+            ),
+            (
+                "gpt-5.6-luna",
+                (0.2, 1.2, Some(0.02)),
+                (0.4, 1.8, Some(0.04)),
+            ),
+            (
+                "gpt-6-astra",
+                (10.0, 50.0, Some(1.0)),
+                (20.0, 75.0, Some(2.0)),
+            ),
         ] {
-            assert_eq!(codex_long_context_rates(model), Some(expected), "{model}");
+            let pricing = catalog_pricing(model, catalog_rates(base, Some(long_context)));
+            let price = |(input, output, cache_read): (f64, f64, Option<f64>), prompt: u64| {
+                let cached = 100_000;
+                let cache_read = cache_read.unwrap_or(input);
+                ((prompt - cached) as f64 * input + cached as f64 * cache_read + 10_000.0 * output)
+                    / 1_000_000.0
+            };
+            for (prompt, rates) in [(272_000, base), (300_000, long_context)] {
+                let cost = estimate_cost(&prompt_event(model, prompt, 100_000), &pricing).unwrap();
+                let expected = price(rates, prompt);
+                assert!(
+                    (cost - expected).abs() < 0.000_001,
+                    "{model} {prompt}: {cost}"
+                );
+            }
         }
-        assert_eq!(
-            codex_long_context_rates("gpt-5.5-2026-04-23"),
-            Some((10.0, 45.0, 1.0))
-        );
-        assert_eq!(codex_long_context_rates("gpt-5.3-codex"), None);
+    }
+
+    #[test]
+    fn codex_model_without_a_catalog_tier_keeps_base_rates_above_272k() {
+        let pricing = catalog_pricing("gpt-5.5", catalog_rates((5.0, 30.0, Some(0.5)), None));
+        let cost = estimate_cost(&prompt_event("gpt-5.5", 300_000, 0), &pricing).unwrap();
+
+        assert!((cost - 1.8).abs() < 0.000_001, "{cost}");
     }
 
     #[test]
