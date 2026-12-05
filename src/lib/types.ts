@@ -24,6 +24,15 @@ export interface ValueMetric {
   label: string;
   values: MetricValue[];
   expiriesAt: string[];
+  resets?: ResetEntry[];
+}
+
+export interface ResetEntry {
+  grantId: string;
+  expiresAt: string;
+  claimable: boolean;
+  next: boolean;
+  restores: string[];
 }
 
 export interface StatusMetric {

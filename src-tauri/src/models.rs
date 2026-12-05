@@ -77,6 +77,25 @@ pub struct ValueMetric {
     pub values: Vec<MetricValue>,
     #[serde(default)]
     pub expiries_at: Vec<DateTime<Utc>>,
+    /// One entry per rate limit reset, when the provider claims each reset by its grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resets: Vec<ResetEntry>,
+}
+
+/// A rate limit reset the user can pick, with the grant a claim names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetEntry {
+    pub grant_id: String,
+    pub expires_at: DateTime<Utc>,
+    /// Whether the provider says the reset can be used now.
+    pub claimable: bool,
+    /// Whether the provider names this grant as the one to use first.
+    #[serde(default)]
+    pub next: bool,
+    /// The limits the reset refills, empty when they are not all known.
+    #[serde(default)]
+    pub restores: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

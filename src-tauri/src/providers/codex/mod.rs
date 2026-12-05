@@ -358,6 +358,7 @@ impl crate::providers::UsageProvider for CodexProvider {
     fn claim_reset_credit(
         &self,
         expires_at: chrono::DateTime<Utc>,
+        _grant_id: Option<&str>,
         redeem_request_id: &str,
     ) -> Option<crate::providers::reset_claim::ResetClaimOutcome> {
         Some(self.reset_claims.claim(expires_at, redeem_request_id))

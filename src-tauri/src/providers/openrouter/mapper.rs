@@ -100,6 +100,7 @@ fn dollars_value(id: &str, label: &str, number: f64) -> ValueMetric {
             estimated: false,
         }],
         expiries_at: Vec::new(),
+        resets: Vec::new(),
     }
 }
 

@@ -3,13 +3,14 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { claimResetCredit } from './backend';
   import { formatReset } from './pacing';
-  import type { ResetClaimOutcome } from './types';
+  import type { ResetClaimOutcome, ResetEntry } from './types';
 
   interface Props {
     providerId: string;
     title: string;
     count: number;
     expiries: string[];
+    resets: ResetEntry[];
     now: number;
     timeFormat: 'system' | 'twelveHour' | 'twentyFourHour';
     top: number;
@@ -23,6 +24,7 @@
     title,
     count,
     expiries,
+    resets,
     now,
     timeFormat,
     top,
@@ -30,16 +32,28 @@
     onLeave,
     onDismiss,
   }: Props = $props();
-  let confirmingExpiry = $state<string | null>(null);
-  let pendingExpiry = $state<string | null>(null);
-  let result = $state<{ expiry: string; outcome: ResetClaimOutcome } | null>(null);
+  let confirmingEntry = $state<string | null>(null);
+  let pendingEntry = $state<string | null>(null);
+  let result = $state<{ outcome: ResetClaimOutcome } | null>(null);
   let dialogElement: HTMLDivElement | undefined;
   let cancelButton = $state<HTMLButtonElement>();
   let claimTriggerIndex = $state<number | null>(null);
   const requestIds = new SvelteMap<string, string>();
 
+  // Resets listed with their grant are claimed by it; others by their expiry alone.
+  const sources = $derived(
+    resets.length > 0
+      ? [...resets].sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))
+      : [...expiries].sort().map((expiresAt) => ({
+          grantId: null,
+          expiresAt,
+          claimable: true,
+          restores: [] as string[],
+        })),
+  );
+
   const entries = $derived(
-    [...expiries].sort().map((expiry, index) => {
+    sources.map(({ grantId, expiresAt: expiry, claimable, restores }, index) => {
       const timestamp = new Date(expiry).getTime();
       const remaining = timestamp - now;
       const severity =
@@ -55,8 +69,12 @@
       const exact = formatReset(expiry, now, 'exact', timeFormat).replace(/^Resets\s*/, '');
       const imminent = relative === 'soon';
       return {
-        id: `${expiry}:${index}`,
+        id: `${grantId ?? ''}:${expiry}:${index}`,
+        claimKey: grantId ?? expiry,
+        grantId,
         expiry,
+        claimable,
+        confirmation: confirmationMessage(restores),
         number: index + 1,
         severity,
         exact: imminent ? 'Expiring soon' : exact,
@@ -64,6 +82,16 @@
       };
     }),
   );
+
+  function confirmationMessage(restores: string[]) {
+    if (restores.length === 0) return "Immediately reset your usage limits. This can't be undone.";
+    const last = restores[restores.length - 1];
+    const limits =
+      restores.length === 1
+        ? `${last} limit`
+        : `${restores.slice(0, -1).join(', ')} and ${last} limits`;
+    return `Refills your ${limits} now. This can't be undone.`;
+  }
 
   const resultMessage = $derived(
     result?.outcome === 'success'
@@ -81,20 +109,20 @@
     if (event.key !== 'Escape') return;
     event.preventDefault();
     event.stopPropagation();
-    if (confirmingExpiry) {
+    if (confirmingEntry) {
       void cancelClaim();
       return;
     }
-    if (!pendingExpiry) onDismiss();
+    if (!pendingEntry) onDismiss();
   }
 
-  async function beginClaim(expiry: string, triggerIndex: number) {
-    confirmingExpiry = expiry;
+  async function beginClaim(entry: (typeof entries)[number], triggerIndex: number) {
+    confirmingEntry = entry.id;
     claimTriggerIndex = triggerIndex;
     result = null;
-    if (!requestIds.has(expiry)) {
+    if (!requestIds.has(entry.claimKey)) {
       requestIds.set(
-        expiry,
+        entry.claimKey,
         globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`,
       );
     }
@@ -103,9 +131,9 @@
   }
 
   async function cancelClaim() {
-    if (pendingExpiry) return;
+    if (pendingEntry) return;
     const triggerIndex = claimTriggerIndex;
-    confirmingExpiry = null;
+    confirmingEntry = null;
     await tick();
     if (triggerIndex !== null) {
       dialogElement
@@ -115,21 +143,21 @@
     claimTriggerIndex = null;
   }
 
-  async function confirmClaim(expiry: string) {
-    const requestId = requestIds.get(expiry);
-    if (!requestId || pendingExpiry) return;
-    pendingExpiry = expiry;
+  async function confirmClaim(entry: (typeof entries)[number]) {
+    const requestId = requestIds.get(entry.claimKey);
+    if (!requestId || pendingEntry) return;
+    pendingEntry = entry.id;
     let outcome: ResetClaimOutcome;
     try {
-      outcome = await claimResetCredit(providerId, expiry, requestId);
+      outcome = await claimResetCredit(providerId, entry.expiry, entry.grantId, requestId);
     } catch {
       outcome = 'failed';
     }
-    result = { expiry, outcome };
-    pendingExpiry = null;
-    confirmingExpiry = null;
+    result = { outcome };
+    pendingEntry = null;
+    confirmingEntry = null;
     claimTriggerIndex = null;
-    if (outcome !== 'failed') requestIds.delete(expiry);
+    if (outcome !== 'failed') requestIds.delete(entry.claimKey);
     await tick();
     dialogElement?.focus();
   }
@@ -147,7 +175,7 @@
   onmouseenter={onEnter}
   onfocusin={onEnter}
   onmouseleave={() => {
-    if (!confirmingExpiry && !pendingExpiry && !dialogElement?.contains(document.activeElement)) {
+    if (!confirmingEntry && !pendingEntry && !dialogElement?.contains(document.activeElement)) {
       onLeave();
     }
   }}
@@ -172,7 +200,7 @@
               <i class:reset-rail-hidden={index === entries.length - 1}></i>
             </div>
             <div class="reset-entry-content">
-              {#if confirmingExpiry === entry.expiry}
+              {#if confirmingEntry === entry.id}
                 <!-- biome-ignore lint/a11y/useSemanticElements: Groups the controls of an inline reset confirmation. -->
                 <div
                   class="reset-confirm"
@@ -181,22 +209,20 @@
                   aria-describedby={`reset-confirm-message-${index}`}
                 >
                   <strong id={`reset-confirm-title-${index}`}>Use this reset?</strong>
-                  <span id={`reset-confirm-message-${index}`}
-                    >Immediately reset your usage limits. This can't be undone.</span
-                  >
+                  <span id={`reset-confirm-message-${index}`}>{entry.confirmation}</span>
                   <div>
                     <button
                       class="reset-confirm-primary"
                       type="button"
-                      disabled={pendingExpiry !== null}
-                      onclick={() => confirmClaim(entry.expiry)}
+                      disabled={pendingEntry !== null}
+                      onclick={() => confirmClaim(entry)}
                     >
-                      {pendingExpiry === entry.expiry ? 'Resetting…' : 'Use reset'}
+                      {pendingEntry === entry.id ? 'Resetting…' : 'Use reset'}
                     </button>
                     <button
                       bind:this={cancelButton}
                       type="button"
-                      disabled={pendingExpiry !== null}
+                      disabled={pendingEntry !== null}
                       onclick={() => void cancelClaim()}
                     >
                       Cancel
@@ -207,19 +233,23 @@
                 <div class="reset-entry">
                   <span>{entry.exact}</span>
                   <div class="reset-trailing">
-                    {#if entry.relative}
-                      <small>{entry.relative}</small>
+                    {#if !entry.claimable}
+                      <small class="reset-unusable">Not usable now</small>
+                    {:else}
+                      {#if entry.relative}
+                        <small>{entry.relative}</small>
+                      {/if}
+                      <button
+                        class="reset-use"
+                        type="button"
+                        data-reset-trigger={index}
+                        aria-label={`Use reset expiring ${entry.exact}`}
+                        disabled={pendingEntry !== null}
+                        onclick={() => void beginClaim(entry, index)}
+                      >
+                        Use
+                      </button>
                     {/if}
-                    <button
-                      class="reset-use"
-                      type="button"
-                      data-reset-trigger={index}
-                      aria-label={`Use reset expiring ${entry.exact}`}
-                      disabled={pendingExpiry !== null}
-                      onclick={() => void beginClaim(entry.expiry, index)}
-                    >
-                      Use
-                    </button>
                   </div>
                 </div>
               {/if}
@@ -346,8 +376,8 @@
       transition: opacity 100ms ease;
     }
 
-    .reset-entry:hover .reset-trailing > small,
-    .reset-entry:focus-within .reset-trailing > small {
+    .reset-entry:hover .reset-trailing > small:not(.reset-unusable),
+    .reset-entry:focus-within .reset-trailing > small:not(.reset-unusable) {
       opacity: 0;
     }
 

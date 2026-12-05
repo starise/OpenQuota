@@ -1,11 +1,76 @@
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
-import { liveState, providerCatalog, settingsState } from '../../src/test/appFixtures';
+import type { ResetClaimOutcome } from '../../src/lib/types';
+import {
+  claudeState,
+  providerCatalog as fixtureCatalog,
+  liveState,
+  settingsState,
+} from '../../src/test/appFixtures';
 
 let panelHeight = window.innerHeight;
 let panelHeightMode = 'automatic';
 let currentSettings = structuredClone(settingsState);
 const calls: { command: string; args: Record<string, unknown> }[] = [];
 const errors: string[] = [];
+let claimOutcome: ResetClaimOutcome = 'success';
+
+const providerCatalog = structuredClone(fixtureCatalog);
+providerCatalog.providers
+  .find((provider) => provider.id === 'claude')
+  ?.metrics.push({
+    id: 'claude.rateLimitResets',
+    label: 'Rate Limit Resets',
+    source: { kind: 'value', sourceId: 'rateLimitResets' },
+    pinnable: true,
+    defaultEnabled: true,
+    defaultSection: 'alwaysVisible',
+    defaultPinned: false,
+    tray: null,
+  });
+const claudeSnapshot = claudeState.snapshot;
+if (!claudeSnapshot) throw new Error('The app fixtures need a Claude snapshot.');
+const usageState = {
+  providers: {
+    ...liveState.providers,
+    claude: {
+      ...claudeState,
+      snapshot: {
+        ...claudeSnapshot,
+        valueMetrics: [
+          {
+            id: 'rateLimitResets',
+            label: 'Rate Limit Resets',
+            values: [{ number: 3, kind: 'count' as const, label: 'available', estimated: false }],
+            expiriesAt: ['2099-01-02T00:00:00Z', '2099-01-02T00:00:00Z', '2099-01-04T00:00:00Z'],
+            resets: [
+              {
+                grantId: 'first',
+                expiresAt: '2099-01-02T00:00:00Z',
+                claimable: true,
+                next: true,
+                restores: ['Session'],
+              },
+              {
+                grantId: 'second',
+                expiresAt: '2099-01-02T00:00:00Z',
+                claimable: true,
+                next: false,
+                restores: ['Session', 'Weekly'],
+              },
+              {
+                grantId: 'paused',
+                expiresAt: '2099-01-04T00:00:00Z',
+                claimable: false,
+                next: false,
+                restores: [],
+              },
+            ],
+          },
+        ],
+      },
+    },
+  },
+};
 
 const codex = currentSettings.settings.providers.find((provider) => provider.id === 'codex');
 const claude = providerCatalog.providers.find((provider) => provider.id === 'claude');
@@ -39,6 +104,9 @@ window.__OPENQUOTA_E2E__ = {
   get panelHeightMode() {
     return panelHeightMode;
   },
+  setClaimOutcome(outcome: ResetClaimOutcome) {
+    claimOutcome = outcome;
+  },
 };
 
 mockWindows('main');
@@ -49,7 +117,7 @@ mockIPC(
     try {
       switch (command) {
         case 'get_bootstrap_state':
-          return { usage: liveState, settings: currentSettings, catalog: providerCatalog };
+          return { usage: usageState, settings: currentSettings, catalog: providerCatalog };
         case 'get_app_settings':
           return currentSettings;
         case 'get_panel_resize_edge':
@@ -83,7 +151,9 @@ mockIPC(
         }
         case 'refresh_usage':
         case 'refresh_provider_usage':
-          return liveState;
+          return usageState;
+        case 'claim_reset_credit':
+          return claimOutcome;
         case 'plugin:window|current_monitor':
           return {
             name: 'Playwright',

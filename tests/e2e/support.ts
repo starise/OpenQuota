@@ -10,6 +10,7 @@ interface E2eHarness {
   errors: string[];
   panelHeight: number;
   panelHeightMode: string;
+  setClaimOutcome(outcome: string): void;
 }
 
 declare global {

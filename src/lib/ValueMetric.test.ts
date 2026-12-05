@@ -134,6 +134,97 @@ describe('ValueMetric', () => {
     expect(await screen.findByText('Reset applied.')).toBeInTheDocument();
   });
 
+  it('claims the chosen grant when two resets share an expiry', async () => {
+    mocks.invoke.mockResolvedValue('success');
+    render(ValueMetric, {
+      providerId: 'claude',
+      label: 'Rate Limit Resets',
+      metric: {
+        id: 'rateLimitResets',
+        label: 'Rate Limit Resets',
+        values: [{ number: 2, kind: 'count', label: 'available', estimated: false }],
+        expiriesAt: ['2026-02-20T19:00:00Z', '2026-02-20T19:00:00Z'],
+        resets: [
+          {
+            grantId: 'first',
+            expiresAt: '2026-02-20T19:00:00Z',
+            claimable: true,
+            next: false,
+            restores: [],
+          },
+          {
+            grantId: 'second',
+            expiresAt: '2026-02-20T19:00:00Z',
+            claimable: true,
+            next: false,
+            restores: ['Session', 'Weekly'],
+          },
+        ],
+      },
+      now: Date.parse('2026-02-20T16:00:00Z'),
+      resetDisplay: 'countdown',
+      timeFormat: 'twentyFourHour',
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Rate Limit Resets: 2 available' }));
+    const uses = screen.getAllByRole('button', { name: /Use reset expiring/ });
+    expect(uses).toHaveLength(2);
+    await fireEvent.click(uses[1]);
+    expect(screen.getByRole('group', { name: 'Use this reset?' })).toHaveAccessibleDescription(
+      "Refills your Session and Weekly limits now. This can't be undone.",
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Use reset' }));
+
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith('claim_reset_credit', {
+        providerId: 'claude',
+        expiresAt: '2026-02-20T19:00:00Z',
+        grantId: 'second',
+        redeemRequestId: expect.any(String),
+      }),
+    );
+  });
+
+  it('lists resets that cannot be used now without offering them', async () => {
+    render(ValueMetric, {
+      providerId: 'claude',
+      label: 'Rate Limit Resets',
+      metric: {
+        id: 'rateLimitResets',
+        label: 'Rate Limit Resets',
+        values: [{ number: 2, kind: 'count', label: 'available', estimated: false }],
+        expiriesAt: ['2026-02-20T19:00:00Z', '2026-02-21T19:00:00Z'],
+        resets: [
+          {
+            grantId: 'paused',
+            expiresAt: '2026-02-20T19:00:00Z',
+            claimable: false,
+            next: false,
+            restores: ['Session'],
+          },
+          {
+            grantId: 'ready',
+            expiresAt: '2026-02-21T19:00:00Z',
+            claimable: true,
+            next: false,
+            restores: ['Session'],
+          },
+        ],
+      },
+      now: Date.parse('2026-02-20T16:00:00Z'),
+      resetDisplay: 'countdown',
+      timeFormat: 'twentyFourHour',
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Rate Limit Resets: 2 available' }));
+    expect(screen.getAllByRole('button', { name: /Use reset expiring/ })).toHaveLength(1);
+    expect(screen.getByText('Not usable now')).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: /Use reset expiring/ }));
+    expect(screen.getByRole('group', { name: 'Use this reset?' })).toHaveAccessibleDescription(
+      "Refills your Session limit now. This can't be undone.",
+    );
+  });
+
   it('keeps reset confirmation open when focus moves into the detail panel', async () => {
     vi.useFakeTimers();
     try {
