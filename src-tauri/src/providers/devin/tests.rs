@@ -266,6 +266,45 @@ fn hidden_daily_fills_only_an_absent_weekly_meter_and_is_still_flipped() {
 }
 
 #[test]
+fn omitted_percentage_with_a_reset_is_an_exhausted_window() {
+    let mapped = map_user_status_response(&json!({
+        "userStatus": {"planStatus": {
+            "dailyQuotaResetAtUnix": "1774080000",
+            "weeklyQuotaRemainingPercent": 40,
+            "weeklyQuotaResetAtUnix": "1774166400"
+        }}
+    }))
+    .unwrap();
+    assert_eq!(mapped.quotas.len(), 2);
+    assert_eq!(mapped.quotas[0].id, "daily");
+    assert_eq!(mapped.quotas[0].used_percent, 100.0);
+    assert_eq!(
+        mapped.quotas[0].resets_at,
+        Utc.timestamp_opt(1_774_080_000, 0).single()
+    );
+    assert_eq!(mapped.quotas[1].used_percent, 60.0);
+
+    let only_exhausted = map_user_status_response(&json!({
+        "userStatus": {"planStatus": {"weeklyQuotaResetAtUnix": "1774166400"}}
+    }))
+    .unwrap();
+    assert_eq!(only_exhausted.quotas.len(), 1);
+    assert_eq!(only_exhausted.quotas[0].id, "weekly");
+    assert_eq!(only_exhausted.quotas[0].used_percent, 100.0);
+
+    for body in [
+        json!({"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":"nan","dailyQuotaResetAtUnix":"1774080000"}}}),
+        json!({"userStatus":{"planStatus":{"weeklyQuotaRemainingPercent":"abc","weeklyQuotaResetAtUnix":"1774166400"}}}),
+        json!({"userStatus":{"planStatus":{"dailyQuotaResetAtUnix":"not-a-time"}}}),
+    ] {
+        assert!(matches!(
+            map_user_status_response(&body),
+            Err(DevinError::QuotaUnavailable)
+        ));
+    }
+}
+
+#[test]
 fn partial_fields_remain_usable_while_malformed_envelopes_fail_safely() {
     let daily_only = map_user_status_response(&json!({
         "userStatus": {"planStatus": {

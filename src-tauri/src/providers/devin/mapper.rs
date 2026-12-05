@@ -40,12 +40,6 @@ fn map_user_status(
         .and_then(bool_value)
         == Some(true);
 
-    let daily_remaining = plan_status
-        .and_then(|status| status.get("dailyQuotaRemainingPercent"))
-        .and_then(number);
-    let weekly_remaining = plan_status
-        .and_then(|status| status.get("weeklyQuotaRemainingPercent"))
-        .and_then(number);
     let daily_reset = (!hide_daily)
         .then(|| {
             plan_status
@@ -56,6 +50,18 @@ fn map_user_status(
     let weekly_reset = plan_status
         .and_then(|status| status.get("weeklyQuotaResetAtUnix"))
         .and_then(unix_seconds);
+    let daily_remaining = remaining_percent(
+        plan_status,
+        "dailyQuotaRemainingPercent",
+        "dailyQuotaResetAtUnix",
+        hide_daily,
+    );
+    let weekly_remaining = remaining_percent(
+        plan_status,
+        "weeklyQuotaRemainingPercent",
+        "weeklyQuotaResetAtUnix",
+        hide_daily && daily_remaining.is_some(),
+    );
 
     let mut quotas = Vec::new();
     if !hide_daily {
@@ -117,6 +123,23 @@ fn map_user_status(
         quotas,
         value_metrics,
     })
+}
+
+/// Reads a remaining percentage. Proto3 JSON may omit a zero value, so a missing
+/// percentage next to a valid reset means the window is exhausted. A present but
+/// unreadable percentage stays absent.
+fn remaining_percent(
+    plan_status: Option<&serde_json::Map<String, Value>>,
+    percent_key: &str,
+    reset_key: &str,
+    ignore_omitted: bool,
+) -> Option<f64> {
+    let status = plan_status?;
+    match status.get(percent_key) {
+        Some(value) => number(value),
+        None => (!ignore_omitted && status.get(reset_key).and_then(unix_seconds).is_some())
+            .then_some(0.0),
+    }
 }
 
 fn quota(
