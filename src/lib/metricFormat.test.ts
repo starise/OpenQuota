@@ -16,6 +16,13 @@ describe('shared metric formatting', () => {
     );
   });
 
+  it('keeps the sign of negative dollar values in front of the symbol', () => {
+    expect(formatMetricNumber(-2, 'dollars', 'row')).toBe('-$2.00');
+    expect(formatMetricNumber(-2, 'dollars', 'tray')).toBe('-$2');
+    expect(formatMetricNumber(-1500, 'dollars', 'row')).toBe('-$1.5K');
+    expect(formatMetricNumber(-1500, 'dollars', 'full')).toBe('-$1,500.00');
+  });
+
   it('formats total spend consistently across its surfaces', () => {
     expect(formatSpendValue(2059.07, 'cost')).toBe('$2.1K');
     expect(formatSpendValue(2059.07, 'cost', 'full')).toBe('$2,059.07');
