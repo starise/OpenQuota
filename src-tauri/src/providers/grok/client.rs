@@ -300,12 +300,7 @@ mod tests {
             Err(GrokError::Expired)
         ));
 
-        let delayed = test_http::serve_once_after(
-            test_http::TIMEOUT_TEST_RESPONSE_DELAY,
-            200,
-            &[],
-            r#"{"config":{}}"#,
-        );
+        let delayed = test_http::serve_silent();
         let client = GrokClient::for_test(
             &delayed,
             &delayed,

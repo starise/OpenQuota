@@ -209,12 +209,7 @@ mod tests {
         assert!(matches!(error, ClaudeError::InvalidResponse));
         assert!(!error.to_string().contains("secret-token"));
 
-        let timeout = test_http::serve_once_after(
-            test_http::TIMEOUT_TEST_RESPONSE_DELAY,
-            200,
-            &[],
-            r#"{"plan":"max"}"#,
-        );
+        let timeout = test_http::serve_silent();
         let error = ClaudeClient::with_timeout(test_http::TIMEOUT_TEST_CLIENT_LIMIT)
             .unwrap()
             .fetch_usage("secret-token", &config(&timeout), "test-agent")

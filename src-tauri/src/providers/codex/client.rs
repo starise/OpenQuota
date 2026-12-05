@@ -300,12 +300,7 @@ mod tests {
 
     #[test]
     fn request_timeout_becomes_a_safe_connection_error() {
-        let base = test_http::serve_once_after(
-            test_http::TIMEOUT_TEST_RESPONSE_DELAY,
-            200,
-            &[],
-            r#"{"plan":"plus"}"#,
-        );
+        let base = test_http::serve_silent();
         let client = CodexClient::with_endpoints(
             &format!("{base}/usage"),
             &format!("{base}/reset-credits"),
