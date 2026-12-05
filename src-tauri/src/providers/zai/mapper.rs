@@ -78,18 +78,14 @@ pub fn map_quota(body: &Value) -> Result<Vec<QuotaWindow>, ZaiError> {
         }
     }
 
-    let web_searches = limits
+    let mcp = limits
         .iter()
         .copied()
         .find(|entry| matches_limit(entry, "TIME_LIMIT"))
-        .map(web_search_quota)
+        .map(mcp_quota)
         .transpose()?;
 
-    Ok(session
-        .into_iter()
-        .chain(weekly)
-        .chain(web_searches)
-        .collect())
+    Ok(session.into_iter().chain(weekly).chain(mcp).collect())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -159,7 +155,7 @@ fn percent_quota(
     })
 }
 
-fn web_search_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindow, ZaiError> {
+fn mcp_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindow, ZaiError> {
     let used = number(entry.get("currentValue"))
         .filter(|value| *value >= 0.0)
         .ok_or(ZaiError::InvalidResponse)?;
@@ -168,7 +164,7 @@ fn web_search_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindo
         .ok_or(ZaiError::InvalidResponse)?;
     Ok(QuotaWindow {
         id: "webSearches".into(),
-        label: "Web Searches".into(),
+        label: "MCP".into(),
         used_percent: if limit > 0.0 {
             (used / limit * 100.0).clamp(0.0, 100.0)
         } else {
@@ -179,7 +175,7 @@ fn web_search_quota(entry: &serde_json::Map<String, Value>) -> Result<QuotaWindo
         format: QuotaFormat::Count,
         used_value: Some(used),
         limit_value: Some(limit),
-        unit: Some("searches".into()),
+        unit: Some("calls".into()),
         estimated: false,
         source_note: None,
     })
@@ -225,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_payload_maps_session_weekly_web_searches_and_plan() {
+    fn captured_payload_maps_session_weekly_mcp_and_plan() {
         let mapped = map_usage(&captured_quota(), Some(&captured_subscription())).unwrap();
 
         assert_eq!(mapped.plan.as_deref(), Some("GLM Coding Pro"));
@@ -247,14 +243,14 @@ mod tests {
         let weekly = &mapped.quotas[1];
         assert_eq!(weekly.period_seconds, 7 * 24 * 60 * 60);
 
-        let web = &mapped.quotas[2];
-        assert_eq!(web.format, QuotaFormat::Count);
-        assert_eq!(web.used_value, Some(0.0));
-        assert_eq!(web.limit_value, Some(1_000.0));
-        assert_eq!(web.unit.as_deref(), Some("searches"));
-        assert_eq!(web.period_seconds, MONTHLY_PERIOD_SECONDS);
-        assert!(!web.estimated);
-        assert_eq!(web.source_note, None);
+        let mcp = &mapped.quotas[2];
+        assert_eq!(mcp.format, QuotaFormat::Count);
+        assert_eq!(mcp.used_value, Some(0.0));
+        assert_eq!(mcp.limit_value, Some(1_000.0));
+        assert_eq!(mcp.unit.as_deref(), Some("calls"));
+        assert_eq!(mcp.period_seconds, MONTHLY_PERIOD_SECONDS);
+        assert!(!mcp.estimated);
+        assert_eq!(mcp.source_note, None);
     }
 
     #[test]

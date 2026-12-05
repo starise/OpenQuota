@@ -4,11 +4,11 @@ OpenQuota tracks quota information for the Z.ai GLM Coding Plan.
 
 ## What it tracks
 
-| Metric       | Meaning                                      |
-| ------------ | -------------------------------------------- |
-| Session      | Usage remaining in the rolling 5-hour window |
-| Weekly       | Usage remaining in the rolling 7-day window  |
-| Web Searches | Monthly web-search allowance remaining       |
+| Metric  | Meaning                                      |
+| ------- | -------------------------------------------- |
+| Session | Usage remaining in the rolling 5-hour window |
+| Weekly  | Usage remaining in the rolling 7-day window  |
+| MCP     | Monthly MCP tool-call allowance remaining    |
 
 ## Setup
 

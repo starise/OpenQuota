@@ -88,7 +88,7 @@ OpenQuota supports automatic updates using cryptographically signed update paylo
 | [**Grok**](docs/providers/grok.md)               | Weekly allowance, extra usage status, token history, estimated spend                               |
 | [**OpenCode**](docs/providers/opencode.md)       | OpenCode Go session, weekly and monthly spend caps, local hosted usage history                     |
 | [**OpenRouter**](docs/providers/openrouter.md)   | Credit balance, daily, weekly and monthly spend                                                    |
-| [**Z.ai**](docs/providers/zai.md)                | GLM Coding Plan session, weekly and web-search quotas                                              |
+| [**Z.ai**](docs/providers/zai.md)                | GLM Coding Plan session, weekly and MCP quotas                                                     |
 | [**Kimi**](docs/providers/kimi.md)               | Kimi Code session and weekly quotas                                                                |
 | [**MiniMax**](docs/providers/minimax.md)         | Token Plan session and weekly quotas                                                               |
 

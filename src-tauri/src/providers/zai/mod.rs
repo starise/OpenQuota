@@ -58,13 +58,13 @@ pub(crate) fn definition() -> ProviderDefinition {
             ),
             MetricDefinition::quota(
                 "zai.webSearches",
-                "Web Searches",
+                "MCP",
                 "webSearches",
                 false,
                 true,
                 MetricSection::OnDemand,
                 false,
-                "Search",
+                "MCP",
             ),
         ],
     }
@@ -308,7 +308,7 @@ mod tests {
             ["session", "weekly", "webSearches"]
         );
         assert_eq!(snapshot.quotas[2].format, QuotaFormat::Count);
-        assert_eq!(snapshot.quotas[2].unit.as_deref(), Some("searches"));
+        assert_eq!(snapshot.quotas[2].unit.as_deref(), Some("calls"));
         assert!(snapshot.status_metrics.is_empty());
         assert!(snapshot.warnings.is_empty());
     }
