@@ -85,13 +85,22 @@ fn quota_from_model(model: &Value, window: Window) -> Result<Option<QuotaWindow>
             DEFAULT_INTERVAL_PERIOD_SECONDS,
         ),
     };
-    if number(model.get(status_key)).map(|status| status as u16) == Some(3) {
-        return Ok(Some(unlimited_quota(
-            id,
-            label,
-            number(model.get(end_key)).and_then(millis_time),
-            default_period,
-        )));
+    // `status = 3` marks a window without a quota. Only the weekly window of
+    // the text-generation model with its full allowance left is shown as
+    // unlimited; a session window in that state is a placeholder with nothing
+    // to measure, so it is left out instead of claiming unlimited usage.
+    let unquoted = number(model.get(status_key)).map(|status| status as u16) == Some(3)
+        && number(model.get(remaining_key)).is_some_and(|value| value >= 100.0);
+    if unquoted {
+        return Ok(match window {
+            Window::Weekly => Some(unlimited_quota(
+                id,
+                label,
+                number(model.get(end_key)).and_then(millis_time),
+                default_period,
+            )),
+            Window::Interval => None,
+        });
     }
     let allowance_percent = if matches!(window, Window::Weekly) {
         number(model.get("weekly_boost_permille"))
@@ -324,6 +333,36 @@ mod tests {
             .find(|quota| quota.id == "weekly")
             .unwrap();
         assert_eq!(weekly.label, "Weekly (Unlimited)");
+    }
+
+    #[test]
+    fn zero_total_session_placeholder_is_not_unlimited() {
+        let mut body = captured();
+        body["model_remains"][0]["current_interval_status"] = json!(3);
+        body["model_remains"][0]["current_interval_remaining_percent"] = json!(100);
+        let mapped = map_usage(&body).unwrap();
+        assert_eq!(
+            mapped
+                .quotas
+                .iter()
+                .map(|quota| (quota.id.as_str(), quota.label.as_str()))
+                .collect::<Vec<_>>(),
+            [("weekly", "Weekly (Unlimited)")]
+        );
+    }
+
+    #[test]
+    fn weekly_status_three_needs_full_remaining_to_be_unlimited() {
+        let mut body = captured();
+        body["model_remains"][0]["current_weekly_remaining_percent"] = json!(40);
+        let mapped = map_usage(&body).unwrap();
+        let weekly = mapped
+            .quotas
+            .iter()
+            .find(|quota| quota.id == "weekly")
+            .unwrap();
+        assert_eq!(weekly.label, "Weekly");
+        assert_eq!(weekly.used_percent, 60.0);
     }
 
     #[test]
