@@ -249,8 +249,7 @@ fn expand_home(value: &str, home: &Path) -> PathBuf {
 pub fn parse_jsonl(content: &str) -> Vec<ClaudeTokenEvent> {
     content
         .lines()
-        .filter(|line| line.contains("\"usage\":{"))
-        .filter(|line| !has_unsupported_null_field(line))
+        .filter(|line| line.contains("usage"))
         .flat_map(|line| parse_entries(line).unwrap_or_default())
         .collect()
 }
@@ -264,6 +263,9 @@ fn parse_entries(line: &str) -> Option<Vec<ClaudeTokenEvent>> {
     let object: Value = serde_json::from_str(line).ok()?;
     let timestamp = parse_log_timestamp(object.get("timestamp")?.as_str()?)?;
     let message = object.get("message")?;
+    if has_unsupported_null_field(&object, message) {
+        return None;
+    }
     if object
         .get("version")
         .and_then(Value::as_str)
@@ -523,23 +525,27 @@ fn is_semver_prefix(value: &str) -> bool {
     true
 }
 
-fn has_unsupported_null_field(line: &str) -> bool {
-    const FIELDS: [&str; 11] = [
-        "id",
+fn has_unsupported_null_field(object: &Value, message: &Value) -> bool {
+    let is_null = |parent: &Value, field: &str| parent.get(field).is_some_and(Value::is_null);
+    let usage = message.get("usage").unwrap_or(&Value::Null);
+    [
         "cwd",
-        "model",
-        "speed",
         "costUSD",
         "version",
         "sessionId",
         "requestId",
         "isApiErrorMessage",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
-    ];
-    FIELDS
+    ]
+    .iter()
+    .any(|field| is_null(object, field))
+        || ["id", "model"].iter().any(|field| is_null(message, field))
+        || [
+            "speed",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
         .iter()
-        .any(|field| line.contains(&format!("\"{field}\":null")))
+        .any(|field| is_null(usage, field))
 }
 
 #[cfg(test)]
@@ -551,7 +557,7 @@ mod tests {
 
     use super::{
         aggregate, claude_roots, deduplicate, discover_files, discover_files_in_roots,
-        has_unsupported_null_field, is_semver_prefix, parse_jsonl, parse_line, ClaudeTokenEvent,
+        is_semver_prefix, parse_jsonl, parse_line, ClaudeTokenEvent,
     };
     use crate::pricing::{test_bundled_pricing, TokenBreakdown};
 
@@ -667,12 +673,10 @@ mod tests {
         assert!(parse_jsonl(null_speed).is_empty());
         assert!(is_semver_prefix("1.0.24-beta.1"));
         assert!(!is_semver_prefix("1.0"));
-        assert!(!has_unsupported_null_field(
-            r#"{"message":{"content":null}}"#
-        ));
-        assert!(!has_unsupported_null_field(
-            r#"{"message":{"usage":{"speed": null}}}"#
-        ));
+        let null_id = r#"{"timestamp":"2026-02-20T12:00:00Z","message":{"id":null,"usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let null_cost = r#"{"timestamp":"2026-02-20T12:00:00Z","costUSD":null,"message":{"usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        assert!(parse_jsonl(null_id).is_empty());
+        assert!(parse_jsonl(null_cost).is_empty());
     }
 
     #[test]
@@ -808,6 +812,14 @@ mod tests {
         assert_eq!(today.estimated_cost_usd, Some(1.75));
         assert!(today.estimate_complete);
         assert!(today.unknown_models.is_empty());
+    }
+
+    #[test]
+    fn nested_null_ids_and_spaced_usage_do_not_discard_a_response() {
+        let nested = r#"{"timestamp":"2026-07-15T08:00:00Z","message":{"id":"msg_1","model":"claude-opus-4-6","content":[{"type":"tool_use","input":{"id":null,"speed":null}}],"usage":{"input_tokens":10,"output_tokens":5}}}"#;
+        let spaced = r#"{ "timestamp": "2026-07-15T08:00:00Z", "message": { "model": "claude-opus-4-6", "usage" : { "input_tokens": 7, "output_tokens": 3 } } }"#;
+        assert_eq!(parse_jsonl(nested).len(), 1);
+        assert_eq!(parse_jsonl(spaced).len(), 1);
     }
 
     #[test]
