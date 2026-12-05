@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -12,27 +11,64 @@ use zeroize::{Zeroize, Zeroizing};
 use super::{database::open_read_only, OpenCodeError};
 
 const MAX_AUTH_FILE_BYTES: u64 = 1024 * 1024;
+const DEFAULT_DATABASE: &str = "opencode.db";
 const LEGACY_CREDENTIAL_MIGRATION: &str = "20260805200742_import_legacy_credentials";
 
 #[derive(Debug, Clone)]
 pub(crate) struct OpenCodePaths {
     data_directory: PathBuf,
+    database: Option<PathBuf>,
 }
 
 impl OpenCodePaths {
     pub(crate) fn new() -> Self {
+        Self::from_environment(|name| std::env::var(name).ok(), &home_directory())
+    }
+
+    fn from_environment(
+        environment: impl Fn(&str) -> Option<String>,
+        home_directory: &Path,
+    ) -> Self {
+        let data_directory = data_directory(&environment, home_directory);
         Self {
-            data_directory: data_directory(|name| std::env::var(name).ok(), &home_directory()),
+            database: active_database(&data_directory, environment("OPENCODE_DB")),
+            data_directory,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn for_data_directory(data_directory: PathBuf) -> Self {
-        Self { data_directory }
+        Self {
+            database: active_database(&data_directory, None),
+            data_directory,
+        }
     }
 
+    #[cfg(test)]
+    fn database_path(&self) -> Option<PathBuf> {
+        self.database.clone()
+    }
+
+    /// The database OpenCode itself opens, so at most one file.
     pub(crate) fn database_files(&self) -> Result<Vec<PathBuf>, OpenCodeError> {
-        database_files(&self.data_directory)
+        let Some(path) = &self.database else {
+            return Ok(Vec::new());
+        };
+        match fs::metadata(path) {
+            Ok(_) => Ok(vec![path.clone()]),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent_is_file = path
+                    .parent()
+                    .and_then(|parent| fs::metadata(parent).ok())
+                    .is_some_and(|metadata| !metadata.is_dir());
+                if parent_is_file {
+                    Err(OpenCodeError::DataDirectoryUnreadable)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            Err(_) => Err(OpenCodeError::DataDirectoryUnreadable),
+        }
     }
 
     pub(crate) fn go_api_key(&self) -> Result<Option<Zeroizing<String>>, OpenCodeError> {
@@ -130,32 +166,14 @@ fn data_directory(environment: impl Fn(&str) -> Option<String>, home_directory: 
     home_directory.join(".local").join("share").join("opencode")
 }
 
-fn database_files(data_directory: &Path) -> Result<Vec<PathBuf>, OpenCodeError> {
-    let entries = match fs::read_dir(data_directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(OpenCodeError::DataDirectoryUnreadable),
-    };
-
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|_| OpenCodeError::DataDirectoryUnreadable)?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.starts_with("opencode") && name.ends_with(".db") {
-            paths.push(entry.path());
-        }
+/// Mirrors the CLI's `databasePath`: `OPENCODE_DB`, absolute or relative to the data
+/// directory, wins. Otherwise every release channel uses `opencode.db`. `:memory:` has no file.
+fn active_database(data_directory: &Path, configured: Option<String>) -> Option<PathBuf> {
+    match configured.and_then(non_empty) {
+        Some(name) if name == ":memory:" => None,
+        Some(name) => Some(data_directory.join(name)),
+        None => Some(data_directory.join(DEFAULT_DATABASE)),
     }
-    paths.sort();
-
-    let mut identities = BTreeSet::new();
-    paths.retain(|path| {
-        let identity = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        identities.insert(identity)
-    });
-    Ok(paths)
 }
 
 fn home_directory() -> PathBuf {
@@ -190,7 +208,7 @@ mod tests {
     use rusqlite::Connection;
     use tempfile::tempdir;
 
-    use super::{data_directory, database_files, OpenCodePaths, MAX_AUTH_FILE_BYTES};
+    use super::{data_directory, OpenCodePaths, MAX_AUTH_FILE_BYTES};
     use crate::providers::opencode::OpenCodeError;
 
     fn create_migrated_database(path: &Path) -> Connection {
@@ -258,38 +276,125 @@ mod tests {
     }
 
     #[test]
-    fn database_discovery_is_sorted_deduplicated_and_channel_aware() {
+    fn active_database_follows_opencode_db_like_the_cli() {
+        let home = Path::new("/users/me");
+        let paths = |db: Option<&str>| {
+            let environment = HashMap::from([
+                ("OPENCODE_DATA_DIR", "/data/opencode"),
+                ("OPENCODE_DB", db.unwrap_or("")),
+            ]);
+            OpenCodePaths::from_environment(
+                |name| {
+                    environment
+                        .get(name)
+                        .filter(|value| !value.is_empty())
+                        .map(ToString::to_string)
+                },
+                home,
+            )
+        };
+        let directory = Path::new("/data/opencode");
+        assert_eq!(
+            paths(None).database_path(),
+            Some(directory.join("opencode.db"))
+        );
+        assert_eq!(
+            paths(Some("work.db")).database_path(),
+            Some(directory.join("work.db"))
+        );
+        assert_eq!(
+            paths(Some("sub/work.db")).database_path(),
+            Some(directory.join("sub/work.db"))
+        );
+        let absolute = std::env::temp_dir().join("elsewhere.db");
+        assert_eq!(
+            paths(Some(absolute.to_str().unwrap())).database_path(),
+            Some(absolute)
+        );
+        assert_eq!(paths(Some(":memory:")).database_path(), None);
+    }
+
+    #[test]
+    fn only_the_active_database_is_listed_never_other_channels() {
         let directory = tempdir().unwrap();
-        for name in [
-            "opencode-next.db",
-            "opencode.db",
-            "opencode.db-wal",
-            "other.db",
-        ] {
+        for name in ["opencode-next.db", "opencode.db", "other.db"] {
             fs::write(directory.path().join(name), "").unwrap();
         }
 
-        let paths = database_files(directory.path()).unwrap();
+        let paths = OpenCodePaths::for_data_directory(directory.path().to_path_buf());
         assert_eq!(
-            paths,
-            [
-                directory.path().join("opencode-next.db"),
-                directory.path().join("opencode.db"),
-            ]
+            paths.database_files().unwrap(),
+            [directory.path().join("opencode.db")]
         );
+    }
+
+    #[test]
+    fn credential_is_never_taken_from_another_channel_database() {
+        let directory = tempdir().unwrap();
+        let other = create_migrated_database(&directory.path().join("opencode-next.db"));
+        other.execute_batch(
+            r#"INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
+               VALUES ('k', 'opencode-go', 'API key', '{"type":"key","key":"next-channel-key"}', 1, 1, 1);"#,
+        ).unwrap();
+        drop(other);
+        drop(create_migrated_database(
+            &directory.path().join("opencode.db"),
+        ));
+
+        let paths = OpenCodePaths::for_data_directory(directory.path().to_path_buf());
+
+        assert!(paths.go_api_key().unwrap().is_none());
+    }
+
+    #[test]
+    fn opencode_db_selects_both_the_credential_and_the_history_source() {
+        let directory = tempdir().unwrap();
+        let default = create_migrated_database(&directory.path().join("opencode.db"));
+        default.execute_batch(
+            r#"INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
+               VALUES ('k', 'opencode-go', 'API key', '{"type":"key","key":"default-key"}', 1, 1, 1);"#,
+        ).unwrap();
+        drop(default);
+        let custom = create_migrated_database(&directory.path().join("custom.db"));
+        custom.execute_batch(
+            r#"INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated)
+               VALUES ('k', 'opencode-go', 'API key', '{"type":"key","key":"custom-key"}', 1, 1, 1);"#,
+        ).unwrap();
+        drop(custom);
+
+        let data = directory.path().to_string_lossy().into_owned();
+        let environment = HashMap::from([
+            ("OPENCODE_DATA_DIR", data.as_str()),
+            ("OPENCODE_DB", "custom.db"),
+        ]);
+        let paths = OpenCodePaths::from_environment(
+            |name| environment.get(name).map(ToString::to_string),
+            Path::new(""),
+        );
+
+        assert_eq!(
+            paths.database_files().unwrap(),
+            [directory.path().join("custom.db")]
+        );
+        assert_eq!(paths.go_api_key().unwrap().unwrap().as_str(), "custom-key");
     }
 
     #[test]
     fn missing_directory_is_absence_but_unreadable_path_is_typed() {
         let directory = tempdir().unwrap();
-        assert!(database_files(&directory.path().join("missing"))
-            .unwrap()
-            .is_empty());
+        assert!(
+            OpenCodePaths::for_data_directory(directory.path().join("missing"))
+                .database_files()
+                .unwrap()
+                .is_empty()
+        );
 
         let file = directory.path().join("not-a-directory");
         fs::write(&file, "").unwrap();
         assert_eq!(
-            database_files(&file).unwrap_err(),
+            OpenCodePaths::for_data_directory(file)
+                .database_files()
+                .unwrap_err(),
             OpenCodeError::DataDirectoryUnreadable
         );
     }

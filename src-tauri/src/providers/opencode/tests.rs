@@ -940,7 +940,7 @@ fn empty_readable_database_does_not_hide_missing_go_subscription() {
 }
 
 #[test]
-fn transient_account_quota_failure_is_propagated_with_local_history() {
+fn transient_account_quota_failure_keeps_local_history_and_warns() {
     let directory = tempdir().unwrap();
     fs::write(
         directory.path().join("auth.json"),
@@ -964,7 +964,13 @@ fn transient_account_quota_failure_is_propagated_with_local_history() {
         now(),
     );
 
-    let error = provider.refresh().unwrap_err();
+    let snapshot = provider.refresh().unwrap();
 
-    assert_eq!(error.kind(), ProviderErrorKind::RateLimited);
+    assert!(snapshot.plan.is_none());
+    assert!(snapshot.quotas.is_empty());
+    assert!(snapshot.usage.today.is_some());
+    assert!(snapshot
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("HTTP 429")));
 }

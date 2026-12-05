@@ -26,6 +26,11 @@ database after the v2 credential migration or from `auth.json` before the migrat
 local session history from the same data directory. `OPENCODE_DATA_DIR` and `XDG_DATA_HOME` are
 respected when present.
 
+OpenQuota opens the same database file as OpenCode: `OPENCODE_DB` when set, either an absolute
+path or a name relative to the data directory, and `opencode.db` otherwise. Both the Go key and
+the local history come from that one database; other `opencode*.db` files in the data directory
+are ignored. An in-memory database (`:memory:`) leaves nothing to read.
+
 ## Troubleshooting
 
 - **OpenCode was not detected** — sign in to OpenCode Go or complete a local OpenCode session.
