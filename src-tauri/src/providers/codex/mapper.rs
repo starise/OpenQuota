@@ -7,6 +7,7 @@ use super::{client::UsageResponse, CodexError};
 
 const SESSION_PERIOD_SECONDS: u64 = 5 * 60 * 60;
 const WEEKLY_PERIOD_SECONDS: u64 = 7 * 24 * 60 * 60;
+const MONTHLY_PERIOD_SECONDS: u64 = 30 * 24 * 60 * 60;
 const CREDIT_USD_RATE: f64 = 0.04;
 
 pub struct MappedUsage {
@@ -31,18 +32,27 @@ pub fn map_usage(
     }
 
     let rate_limit = response.body.get("rate_limit");
-    let mut quotas = map_classified_windows(
-        rate_limit,
-        WindowMetricLabels {
-            session_id: "session",
-            session_label: "Session",
-            weekly_id: "weekly",
-            weekly_label: "Weekly",
-        },
-        header_number(response, "x-codex-primary-used-percent"),
-        header_number(response, "x-codex-secondary-used-percent"),
-        now,
-    );
+    let array_quotas = if has_window_objects(rate_limit) {
+        Vec::new()
+    } else {
+        map_array_windows(response.body.get("rate_limits"), now)
+    };
+    let mut quotas = if array_quotas.is_empty() {
+        map_classified_windows(
+            rate_limit,
+            WindowMetricLabels {
+                session_id: "session",
+                session_label: "Session",
+                weekly_id: "weekly",
+                weekly_label: "Weekly",
+            },
+            header_number(response, "x-codex-primary-used-percent"),
+            header_number(response, "x-codex-secondary-used-percent"),
+            now,
+        )
+    } else {
+        array_quotas
+    };
     quotas.extend(map_spark_windows(&response.body, now));
 
     let mut value_metrics = Vec::new();
@@ -96,6 +106,17 @@ fn is_spark_entry(entry: &Value) -> bool {
 enum WindowKind {
     Session,
     Weekly,
+    Monthly,
+}
+
+impl WindowKind {
+    fn default_period(self) -> u64 {
+        match self {
+            Self::Session => SESSION_PERIOD_SECONDS,
+            Self::Weekly => WEEKLY_PERIOD_SECONDS,
+            Self::Monthly => MONTHLY_PERIOD_SECONDS,
+        }
+    }
 }
 
 struct WindowMetricLabels<'a> {
@@ -191,11 +212,81 @@ fn map_classified_window(
                 exact_kind(candidate.window).is_none() && candidate.fallback_kind == kind
             })
         })?;
-    let default_period = match kind {
-        WindowKind::Session => SESSION_PERIOD_SECONDS,
-        WindowKind::Weekly => WEEKLY_PERIOD_SECONDS,
-    };
-    map_window(id, label, *candidate, default_period, now)
+    map_window(id, label, *candidate, kind.default_period(), now)
+}
+
+fn has_window_objects(rate_limit: Option<&Value>) -> bool {
+    ["primary_window", "secondary_window"]
+        .into_iter()
+        .any(|key| {
+            rate_limit
+                .and_then(|value| value.get(key))
+                .is_some_and(Value::is_object)
+        })
+}
+
+/// Maps the `rate_limits[]` form, which lists windows without primary or secondary slots.
+/// Windows are classified by length; without any length, the first two keep the
+/// positional session and weekly roles of the object form.
+fn map_array_windows(windows: Option<&Value>, now: DateTime<Utc>) -> Vec<QuotaWindow> {
+    let windows = windows
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|window| window.is_object() && number(window.get("used_percent")).is_some())
+        .collect::<Vec<_>>();
+    let kinds = windows
+        .iter()
+        .map(|window| array_window_kind(window))
+        .collect::<Vec<_>>();
+    let positional = kinds.iter().all(Option::is_none);
+    let mut slots = [None; 3];
+    for (index, (window, kind)) in windows.into_iter().zip(kinds).enumerate() {
+        let kind = if positional {
+            [WindowKind::Session, WindowKind::Weekly]
+                .get(index)
+                .copied()
+        } else {
+            kind
+        };
+        let slot = match kind {
+            Some(WindowKind::Session) => 0,
+            Some(WindowKind::Weekly) => 1,
+            Some(WindowKind::Monthly) => 2,
+            None => continue,
+        };
+        slots[slot].get_or_insert(window);
+    }
+    [
+        (WindowKind::Session, "session", "Session"),
+        (WindowKind::Weekly, "weekly", "Weekly"),
+        (WindowKind::Monthly, "monthly", "Monthly"),
+    ]
+    .into_iter()
+    .zip(slots)
+    .filter_map(|((kind, id, label), window)| {
+        let window = window?;
+        let candidate = WindowCandidate {
+            window: Some(window),
+            used_percent: number(window.get("used_percent")),
+            fallback_kind: kind,
+        };
+        map_window(id, label, candidate, kind.default_period(), now)
+    })
+    .collect()
+}
+
+fn array_window_kind(window: &Value) -> Option<WindowKind> {
+    let seconds = number(window.get("limit_window_seconds"))?;
+    if seconds == SESSION_PERIOD_SECONDS as f64 {
+        Some(WindowKind::Session)
+    } else if seconds >= MONTHLY_PERIOD_SECONDS as f64 {
+        Some(WindowKind::Monthly)
+    } else if seconds >= WEEKLY_PERIOD_SECONDS as f64 {
+        Some(WindowKind::Weekly)
+    } else {
+        None
+    }
 }
 
 fn exact_kind(window: Option<&Value>) -> Option<WindowKind> {
@@ -435,6 +526,84 @@ mod tests {
         assert_eq!(mapped.quotas[0].used_percent, 10.0);
         assert_eq!(mapped.quotas[1].used_percent, 20.0);
         assert_eq!(mapped.quotas[0].period_seconds, SESSION_PERIOD_SECONDS);
+    }
+
+    #[test]
+    fn maps_array_only_windows_including_monthly_by_duration() {
+        let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let mapped = map_usage(
+            &response(json!({
+                "rate_limits": [
+                    {"used_percent": 30, "limit_window_seconds": 2_592_000, "reset_at": 1_801_000_000},
+                    {"used_percent": 20, "limit_window_seconds": 604_800, "reset_at": 1_800_500_000},
+                    {"used_percent": 10, "limit_window_seconds": 18_000, "reset_after_seconds": 60},
+                    {"limit_window_seconds": null}
+                ]
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+
+        let quotas = mapped
+            .quotas
+            .iter()
+            .map(|quota| (quota.id.as_str(), quota.label.as_str(), quota.used_percent))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            quotas,
+            [
+                ("session", "Session", 10.0),
+                ("weekly", "Weekly", 20.0),
+                ("monthly", "Monthly", 30.0)
+            ]
+        );
+        assert_eq!(mapped.quotas[2].period_seconds, 2_592_000);
+        assert_eq!(
+            mapped.quotas[2].resets_at,
+            Some(Utc.timestamp_opt(1_801_000_000, 0).unwrap())
+        );
+        assert_eq!(
+            mapped.quotas[0].resets_at,
+            Some(now + chrono::Duration::seconds(60))
+        );
+    }
+
+    #[test]
+    fn array_windows_without_durations_keep_positional_fallbacks() {
+        let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let mapped = map_usage(
+            &response(json!({
+                "rate_limits": [{"used_percent": 11}, {"used_percent": 22}]
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(mapped.quotas.len(), 2);
+        assert_eq!(mapped.quotas[0].id, "session");
+        assert_eq!(mapped.quotas[0].used_percent, 11.0);
+        assert_eq!(mapped.quotas[1].id, "weekly");
+        assert_eq!(mapped.quotas[1].used_percent, 22.0);
+    }
+
+    #[test]
+    fn object_windows_take_precedence_over_the_array() {
+        let now = Utc.timestamp_opt(1_800_000_000, 0).unwrap();
+        let mapped = map_usage(
+            &response(json!({
+                "rate_limit": {"primary_window": {"used_percent": 10}},
+                "rate_limits": [{"used_percent": 90, "limit_window_seconds": 2_592_000}]
+            })),
+            None,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(mapped.quotas.len(), 1);
+        assert_eq!(mapped.quotas[0].id, "session");
+        assert_eq!(mapped.quotas[0].used_percent, 10.0);
     }
 
     #[test]

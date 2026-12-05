@@ -61,6 +61,16 @@ pub(crate) fn definition() -> ProviderDefinition {
                 "W",
             ),
             MetricDefinition::quota(
+                "codex.monthly",
+                "Monthly",
+                "monthly",
+                false,
+                true,
+                MetricSection::AlwaysVisible,
+                false,
+                "Mo",
+            ),
+            MetricDefinition::quota(
                 "codex.spark",
                 "Spark",
                 "spark",

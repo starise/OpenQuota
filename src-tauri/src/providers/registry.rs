@@ -554,6 +554,7 @@ mod tests {
             [
                 "codex.session",
                 "codex.weekly",
+                "codex.monthly",
                 "codex.spark",
                 "codex.sparkWeekly",
                 "codex.trend",
@@ -587,11 +588,11 @@ mod tests {
         let serialized = serde_json::to_value(catalog).unwrap();
         assert_eq!(serialized["providers"][1]["displayName"], "Codex");
         assert_eq!(
-            serialized["providers"][1]["metrics"][6]["source"],
+            serialized["providers"][1]["metrics"][7]["source"],
             serde_json::json!({"kind":"value","sourceId":"rateLimitResets"})
         );
         assert_eq!(
-            serialized["providers"][1]["metrics"][9]["source"],
+            serialized["providers"][1]["metrics"][10]["source"],
             serde_json::json!({"kind":"usage","period":"last30Days"})
         );
     }
