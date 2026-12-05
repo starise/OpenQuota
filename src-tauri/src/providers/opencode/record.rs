@@ -121,9 +121,15 @@ pub(super) fn parse_message(
     session_id: String,
     message_id: String,
     column_timestamp: Option<i64>,
+    column_type: Option<&str>,
     value: &Value,
 ) -> Option<ParsedMessage> {
-    if value.get("role").and_then(Value::as_str) != Some("assistant") {
+    // v2 stores the message type in a column; legacy rows keep the role in JSON.
+    let records_usage = match column_type {
+        Some(kind) => matches!(kind, "assistant" | "compaction"),
+        None => value.get("role").and_then(Value::as_str) == Some("assistant"),
+    };
+    if !records_usage {
         return None;
     }
     let provider_id = provider_id(value)?;

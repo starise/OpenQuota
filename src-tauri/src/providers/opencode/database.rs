@@ -20,6 +20,11 @@ const PROVIDER_JSON: &str = "COALESCE(\
     json_extract(m.data,'$.provider_id'),\
     json_extract(m.data,'$.model.providerID'),\
     json_extract(m.data,'$.model.providerId'))";
+/// v2 message types that record model usage.
+const V2_USAGE_TYPES: &str = "('assistant','compaction')";
+const V1_MIGRATION_COMPLETED: &str = "EXISTS(SELECT 1 FROM kv \
+    WHERE key = 'migration.v1-v2' AND json_valid(value) \
+      AND json_extract(value,'$.phase') = 'completed')";
 #[derive(Debug, Default)]
 pub(crate) struct DatabaseUsage {
     pub(crate) records: Vec<UsageRecord>,
@@ -46,16 +51,25 @@ pub(crate) fn read_database(
 
     let connection = open_read_only(path)?;
     let schema = inspect_schema(&connection)?;
-    let mut messages = load_messages(&connection, &schema, cutoff_ms)?;
-    let parts = load_parts(&connection, &schema, cutoff_ms, &messages)?;
-
-    let mut records = Vec::with_capacity(messages.len());
-    for message in messages.drain(..) {
-        let message_parts = parts
-            .get(&message.message_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        records.push(message.into_usage(message_parts, pricing));
+    let mut records = Vec::new();
+    if let Some(v2) = &schema.v2 {
+        let messages = load_messages(&connection, v2, cutoff_ms)?;
+        records.extend(
+            messages
+                .into_iter()
+                .map(|message| message.into_usage(&[], pricing)),
+        );
+    }
+    if let Some(legacy) = &schema.legacy {
+        let mut messages = load_messages(&connection, legacy, cutoff_ms)?;
+        let parts = load_parts(&connection, &schema, cutoff_ms, &messages)?;
+        for message in messages.drain(..) {
+            let message_parts = parts
+                .get(&message.message_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            records.push(message.into_usage(message_parts, pricing));
+        }
     }
     Ok(DatabaseRead::Usable(DatabaseUsage { records }))
 }
@@ -63,17 +77,34 @@ pub(crate) fn read_database(
 pub(crate) fn has_hosted_usage(path: &Path) -> Result<bool, ()> {
     let connection = open_read_only(path)?;
     let schema = inspect_schema(&connection)?;
-    let join = schema.session_join_sql();
-    let cost = hosted_cost_sql(schema.part.is_some());
-    let sql = format!(
-        "SELECT EXISTS(\
-            SELECT 1 FROM message m{join} \
-            WHERE json_valid(m.data) \
-              AND json_extract(m.data,'$.role') = 'assistant' \
-              AND {PROVIDER_JSON} IN ('opencode-go','opencode') \
-              AND {cost} \
-            LIMIT 1)"
-    );
+    let mut probes = Vec::new();
+    if let Some(v2) = &schema.v2 {
+        let join = v2.session_join_sql();
+        let cost = numeric_cost_sql("m");
+        probes.push(format!(
+            "EXISTS(\
+                SELECT 1 FROM session_message m{join} \
+                WHERE m.type IN {V2_USAGE_TYPES} \
+                  AND json_valid(m.data) \
+                  AND {PROVIDER_JSON} IN ('opencode-go','opencode') \
+                  AND {cost} \
+                LIMIT 1)"
+        ));
+    }
+    if let Some(legacy) = &schema.legacy {
+        let join = legacy.session_join_sql();
+        let cost = hosted_cost_sql(schema.part.is_some());
+        probes.push(format!(
+            "EXISTS(\
+                SELECT 1 FROM message m{join} \
+                WHERE json_valid(m.data) \
+                  AND json_extract(m.data,'$.role') = 'assistant' \
+                  AND {PROVIDER_JSON} IN ('opencode-go','opencode') \
+                  AND {cost} \
+                LIMIT 1)"
+        ));
+    }
+    let sql = format!("SELECT {}", probes.join(" OR "));
     connection
         .query_row(&sql, [], |row| row.get::<_, bool>(0))
         .map_err(|_| ())
@@ -116,46 +147,106 @@ pub(super) fn open_read_only(path: &Path) -> Result<Connection, ()> {
     Ok(connection)
 }
 
+/// OpenCode v2 writes `session_message`, keyed by `session_v2`, and keeps the
+/// legacy `message`, `part` and `session` tables after migrating them.
 struct DatabaseSchema {
-    message_time_created: bool,
-    join_sessions: bool,
+    v2: Option<MessageSchema>,
+    legacy: Option<MessageSchema>,
     part: Option<PartSchema>,
+}
+
+struct MessageSchema {
+    table: &'static str,
+    session_table: &'static str,
+    type_column: bool,
+    time_created: bool,
+    join_sessions: bool,
+    /// Extra condition that excludes rows superseded by another table.
+    exclude: Option<String>,
 }
 
 struct PartSchema {
     time_created: bool,
 }
 
-impl DatabaseSchema {
-    fn session_join_sql(&self) -> &'static str {
+impl MessageSchema {
+    fn session_join_sql(&self) -> String {
         if self.join_sessions {
-            " INNER JOIN session s ON s.id = m.session_id"
+            format!(
+                " INNER JOIN {} s ON s.id = m.session_id",
+                self.session_table
+            )
         } else {
-            ""
+            String::new()
         }
     }
 }
 
 fn inspect_schema(connection: &Connection) -> Result<DatabaseSchema, ()> {
-    let message = table_columns(connection, "message")?
-        .filter(|columns| {
-            ["id", "session_id", "data"]
-                .iter()
-                .all(|column| columns.contains(*column))
+    let v2 = table_columns(connection, "session_message")?
+        .filter(|columns| has_columns(columns, &["id", "session_id", "type", "data"]))
+        .map(|columns| -> Result<_, ()> {
+            Ok(MessageSchema {
+                table: "session_message",
+                session_table: "session_v2",
+                type_column: true,
+                time_created: columns.contains("time_created"),
+                join_sessions: has_table_column(connection, "session_v2", "id")?,
+                exclude: None,
+            })
         })
-        .ok_or(())?;
-    let join_sessions =
-        table_columns(connection, "session")?.is_some_and(|columns| columns.contains("id"));
-    let part = table_columns(connection, "part")?.and_then(|columns| {
-        (columns.contains("message_id") && columns.contains("data")).then(|| PartSchema {
-            time_created: columns.contains("time_created"),
+        .transpose()?;
+    let legacy = table_columns(connection, "message")?
+        .filter(|columns| has_columns(columns, &["id", "session_id", "data"]))
+        .map(|columns| -> Result<_, ()> {
+            Ok(MessageSchema {
+                table: "message",
+                session_table: "session",
+                type_column: false,
+                time_created: columns.contains("time_created"),
+                join_sessions: has_table_column(connection, "session", "id")?,
+                exclude: v2
+                    .as_ref()
+                    .map(|v2| migrated_legacy_filter(connection, v2))
+                    .transpose()?,
+            })
         })
-    });
-    Ok(DatabaseSchema {
-        message_time_created: message.contains("time_created"),
-        join_sessions,
-        part,
-    })
+        .transpose()?;
+    if v2.is_none() && legacy.is_none() {
+        return Err(());
+    }
+    let part = match legacy {
+        Some(_) => table_columns(connection, "part")?.and_then(|columns| {
+            has_columns(&columns, &["message_id", "data"]).then(|| PartSchema {
+                time_created: columns.contains("time_created"),
+            })
+        }),
+        None => None,
+    };
+    Ok(DatabaseSchema { v2, legacy, part })
+}
+
+/// OpenCode copies each legacy session into v2 under the same message IDs, so
+/// v2 rows win. Legacy rows the copy skips, such as compaction summaries,
+/// still count. Once the migration has completed, a session absent from v2
+/// was deleted there and its legacy rows no longer count.
+fn migrated_legacy_filter(connection: &Connection, v2: &MessageSchema) -> Result<String, ()> {
+    let mut filter = "NOT EXISTS(SELECT 1 FROM session_message v WHERE v.id = m.id)".to_owned();
+    if v2.join_sessions && has_table_column(connection, "kv", "value")? {
+        filter.push_str(&format!(
+            " AND (NOT {V1_MIGRATION_COMPLETED} \
+                OR EXISTS(SELECT 1 FROM session_v2 v WHERE v.id = m.session_id))"
+        ));
+    }
+    Ok(filter)
+}
+
+fn has_columns(columns: &HashSet<String>, required: &[&str]) -> bool {
+    required.iter().all(|column| columns.contains(*column))
+}
+
+fn has_table_column(connection: &Connection, table: &str, column: &str) -> Result<bool, ()> {
+    Ok(table_columns(connection, table)?.is_some_and(|columns| columns.contains(column)))
 }
 
 fn table_columns(connection: &Connection, table: &str) -> Result<Option<HashSet<String>>, ()> {
@@ -185,23 +276,30 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Option<HashSet<
 
 fn load_messages(
     connection: &Connection,
-    schema: &DatabaseSchema,
+    schema: &MessageSchema,
     cutoff_ms: i64,
 ) -> Result<Vec<ParsedMessage>, ()> {
-    let time = if schema.message_time_created {
+    let time = if schema.time_created {
         "m.time_created"
     } else {
         "NULL"
     };
+    let kind = if schema.type_column { "m.type" } else { "NULL" };
+    let table = schema.table;
     let join = schema.session_join_sql();
-    let filter = if schema.message_time_created {
-        timestamp_filter("m.time_created")
-    } else {
-        String::new()
-    };
-    let sql = format!("SELECT m.id, m.session_id, {time}, m.data FROM message m{join}{filter}");
+    let mut conditions = Vec::new();
+    if schema.type_column {
+        conditions.push(format!("m.type IN {V2_USAGE_TYPES}"));
+    }
+    if schema.time_created {
+        conditions.push(timestamp_condition("m.time_created"));
+    }
+    conditions.extend(schema.exclude.clone());
+    let filter = where_sql(&conditions);
+    let sql =
+        format!("SELECT m.id, m.session_id, {time}, m.data, {kind} FROM {table} m{join}{filter}");
     let mut statement = connection.prepare(&sql).map_err(|_| ())?;
-    let mut rows = if schema.message_time_created {
+    let mut rows = if schema.time_created {
         statement
             .query(rusqlite::params![
                 cutoff_ms,
@@ -227,7 +325,14 @@ fn load_messages(
         let Ok(value) = serde_json::from_str::<Value>(&data) else {
             continue;
         };
-        let Some(message) = parse_message(session_id, message_id, column_timestamp, &value) else {
+        let column_type = row_text(row, 4);
+        let Some(message) = parse_message(
+            session_id,
+            message_id,
+            column_timestamp,
+            column_type.as_deref(),
+            &value,
+        ) else {
             continue;
         };
         if message.timestamp.timestamp_millis() >= cutoff_ms {
@@ -243,7 +348,7 @@ fn load_parts(
     cutoff_ms: i64,
     messages: &[ParsedMessage],
 ) -> Result<HashMap<String, Vec<ParsedPart>>, ()> {
-    let Some(part_schema) = &schema.part else {
+    let (Some(legacy), Some(part_schema)) = (&schema.legacy, &schema.part) else {
         return Ok(HashMap::new());
     };
     let message_ids = messages
@@ -254,10 +359,10 @@ fn load_parts(
         return Ok(HashMap::new());
     }
 
-    let filter = if schema.message_time_created {
-        timestamp_filter("m.time_created")
+    let filter = if legacy.time_created {
+        where_sql(&[timestamp_condition("m.time_created")])
     } else if part_schema.time_created {
-        timestamp_filter("p.time_created")
+        where_sql(&[timestamp_condition("p.time_created")])
     } else {
         String::new()
     };
@@ -266,7 +371,7 @@ fn load_parts(
          INNER JOIN message m ON m.id = p.message_id{filter}"
     );
     let mut statement = connection.prepare(&sql).map_err(|_| ())?;
-    let mut rows = if schema.message_time_created || part_schema.time_created {
+    let mut rows = if legacy.time_created || part_schema.time_created {
         statement
             .query(rusqlite::params![
                 cutoff_ms,
@@ -299,8 +404,16 @@ fn load_parts(
     Ok(parts)
 }
 
-fn timestamp_filter(column: &str) -> String {
-    format!(" WHERE ({column} >= ?1 OR ({column} >= ?2 AND {column} < ?3))")
+fn timestamp_condition(column: &str) -> String {
+    format!("({column} >= ?1 OR ({column} >= ?2 AND {column} < ?3))")
+}
+
+fn where_sql(conditions: &[String]) -> String {
+    if conditions.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conditions.join(" AND "))
+    }
 }
 
 fn row_text(row: &Row<'_>, index: usize) -> Option<String> {
