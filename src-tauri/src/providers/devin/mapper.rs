@@ -111,6 +111,7 @@ fn map_user_status(
                     estimated: false,
                 }],
                 expiries_at: Vec::new(),
+                resets: Vec::new(),
             }]
         })
         .unwrap_or_default();

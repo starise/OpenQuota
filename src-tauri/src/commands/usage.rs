@@ -21,6 +21,7 @@ pub async fn claim_reset_credit(
     notifications: State<'_, Arc<NotificationEvaluator>>,
     provider_id: String,
     expires_at: chrono::DateTime<chrono::Utc>,
+    grant_id: Option<String>,
     redeem_request_id: String,
 ) -> Result<ResetClaimOutcome, String> {
     if !settings.enabled_provider_ids().contains(&provider_id) {
@@ -30,7 +31,7 @@ pub async fn claim_reset_credit(
         .runtime(&provider_id)
         .ok_or_else(|| "Provider is not available.".to_owned())?;
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        runtime.claim_reset_credit(expires_at, &redeem_request_id)
+        runtime.claim_reset_credit(expires_at, grant_id.as_deref(), &redeem_request_id)
     })
     .await
     .map_err(|_| "The reset claim could not be completed.".to_owned())?

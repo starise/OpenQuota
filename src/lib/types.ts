@@ -24,6 +24,15 @@ export interface ValueMetric {
   label: string;
   values: MetricValue[];
   expiriesAt: string[];
+  resets?: ResetEntry[];
+}
+
+export interface ResetEntry {
+  grantId: string;
+  expiresAt: string;
+  claimable: boolean;
+  next: boolean;
+  restores: string[];
 }
 
 export interface StatusMetric {
@@ -34,7 +43,16 @@ export interface StatusMetric {
   subtitle?: string | null;
 }
 
-export type ResetClaimOutcome = 'success' | 'nothingToReset' | 'noCredit' | 'failed';
+export type ResetClaimOutcome =
+  | 'success'
+  | 'nothingToReset'
+  | 'noCredit'
+  | 'notNextGrant'
+  | 'cooldown'
+  | 'paused'
+  | 'resetUnconfirmed'
+  | 'stampIndeterminate'
+  | 'failed';
 
 export interface ProviderNotice {
   id: string;

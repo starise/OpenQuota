@@ -146,12 +146,14 @@ pub trait UsageProvider: Send + Sync {
         None
     }
 
-    /// Spends the rate limit reset that expires at `expires_at`. Providers without resets return
-    /// `None`. `redeem_request_id` stays the same when the user retries one claim, so a provider
-    /// can recognise a retry of a claim that may already have landed.
+    /// Spends the rate limit reset that expires at `expires_at`, or the one in `grant_id` when the
+    /// provider lists each reset with its grant. Providers without resets return `None`.
+    /// `redeem_request_id` stays the same when the user retries one claim, so a provider can
+    /// recognise a retry of a claim that may already have landed.
     fn claim_reset_credit(
         &self,
         _expires_at: chrono::DateTime<chrono::Utc>,
+        _grant_id: Option<&str>,
         _redeem_request_id: &str,
     ) -> Option<reset_claim::ResetClaimOutcome> {
         None

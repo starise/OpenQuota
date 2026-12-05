@@ -820,6 +820,7 @@ mod tests {
                     },
                 ],
                 expiries_at: Vec::new(),
+                resets: Vec::new(),
             }],
             status_metrics: Vec::new(),
             notices: Vec::new(),

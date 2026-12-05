@@ -104,6 +104,7 @@ pub fn map_usage(
                             estimated: false,
                         }],
                         expiries_at: Vec::new(),
+                        resets: Vec::new(),
                     });
                 }
             }

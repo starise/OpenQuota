@@ -34,10 +34,16 @@ export function refreshProviderUsage(providerId: string) {
   return invoke<UsageViewState>('refresh_provider_usage', { providerId });
 }
 
-export function claimResetCredit(providerId: string, expiresAt: string, redeemRequestId: string) {
+export function claimResetCredit(
+  providerId: string,
+  expiresAt: string,
+  grantId: string | null,
+  redeemRequestId: string,
+) {
   return invoke<ResetClaimOutcome>('claim_reset_credit', {
     providerId,
     expiresAt,
+    ...(grantId === null ? {} : { grantId }),
     redeemRequestId,
   });
 }

@@ -7,7 +7,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 
 use crate::{
-    models::{MetricValue, MetricValueKind, ValueMetric},
+    models::{MetricValue, MetricValueKind, ResetEntry, ValueMetric},
     providers::reset_claim::ResetClaimOutcome,
 };
 
@@ -21,12 +21,49 @@ pub struct ResetGrant {
     pub id: String,
     pub resets_left: u64,
     pub ends_at: Option<DateTime<Utc>>,
+    /// The usage windows the grant refills, such as `five_hour`.
+    pub clears: Vec<String>,
+    pub grant_type: Option<String>,
+    /// Whether Anthropic says the grant can be used now; `None` when the answer leaves it out.
+    pub usable_now: Option<bool>,
+    pub paused: bool,
+}
+
+impl ResetGrant {
+    /// A grant is offered for a claim unless Anthropic says it can't be used now.
+    pub fn claimable(&self) -> bool {
+        self.usable_now != Some(false) && !self.paused
+    }
+
+    /// The limits the grant refills, by their card labels. A window this doesn't recognize leaves
+    /// the list empty rather than understating it.
+    pub fn restores(&self) -> Vec<String> {
+        if self.clears.is_empty() {
+            return match self.grant_type.as_deref() {
+                Some("session") => vec!["Session".into()],
+                Some("weekly") => vec!["Weekly".into()],
+                _ => Vec::new(),
+            };
+        }
+        self.clears
+            .iter()
+            .map(|window| match window.as_str() {
+                "five_hour" => Some("Session".to_owned()),
+                "seven_day" => Some("Weekly".to_owned()),
+                "seven_day_overage_included" => Some("Fable".to_owned()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResetGrantStatus {
     pub eligible: bool,
     pub grants: Vec<ResetGrant>,
+    /// The grant Anthropic wants used first, when it names one.
+    pub next_grant_id: Option<String>,
 }
 
 impl ResetGrantStatus {
@@ -56,11 +93,23 @@ impl ResetGrantStatus {
                 id: id.to_owned(),
                 resets_left,
                 ends_at: grant.get("ends_at").and_then(reset_date),
+                clears: grant
+                    .get("clears")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+                grant_type: non_empty_text(grant.get("type")),
+                usable_now: grant.get("usable_now").and_then(Value::as_bool),
+                paused: grant.get("paused").and_then(Value::as_bool) == Some(true),
             });
         }
         Some(Self {
             eligible: block.get("eligible").and_then(Value::as_bool) == Some(true),
             grants,
+            next_grant_id: non_empty_text(block.get("next_grant_id")),
         })
     }
 
@@ -73,21 +122,10 @@ impl ResetGrantStatus {
         })
     }
 
-    /// The grant holding the reset that expires at `expiry`, as the reset row listed it.
-    pub fn grant_for_expiry(
-        &self,
-        expiry: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> Option<&ResetGrant> {
-        self.available_grants(now).find(|grant| {
-            grant.ends_at.is_some_and(|ends_at| {
-                ends_at
-                    .signed_duration_since(expiry)
-                    .num_milliseconds()
-                    .abs()
-                    < 1_000
-            })
-        })
+    /// The grant a claim names, while it still holds a reset.
+    pub fn grant_for_id(&self, grant_id: &str, now: DateTime<Utc>) -> Option<&ResetGrant> {
+        self.available_grants(now)
+            .find(|grant| grant.id == grant_id)
     }
 
     /// Records a claim Anthropic accepted, so the row drops the spent reset before the next read.
@@ -100,13 +138,24 @@ impl ResetGrantStatus {
     pub fn metric(&self, now: DateTime<Utc>) -> ValueMetric {
         let mut count = 0;
         let mut expiries_at = Vec::new();
+        let mut resets = Vec::new();
         for grant in self.available_grants(now) {
             count += grant.resets_left;
             if let Some(ends_at) = grant.ends_at {
                 expiries_at.extend(std::iter::repeat_n(ends_at, grant.resets_left as usize));
+                let entry = ResetEntry {
+                    grant_id: grant.id.clone(),
+                    expires_at: ends_at,
+                    claimable: grant.claimable(),
+                    next: self.next_grant_id.as_deref() == Some(grant.id.as_str()),
+                    restores: grant.restores(),
+                };
+                resets.extend(std::iter::repeat_n(entry, grant.resets_left as usize));
             }
         }
         expiries_at.sort();
+        // A stable sort keeps grants that share an expiry in the order Anthropic listed them.
+        resets.sort_by_key(|entry| entry.expires_at);
         ValueMetric {
             id: "rateLimitResets".into(),
             label: "Rate Limit Resets".into(),
@@ -117,8 +166,17 @@ impl ResetGrantStatus {
                 estimated: false,
             }],
             expiries_at,
+            resets,
         }
     }
+}
+
+fn non_empty_text(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 /// Grant ids seen so far look like `full-reset-2611`.
@@ -163,6 +221,11 @@ pub fn outcome_from_claim(status: StatusCode, body: &Value) -> ResetClaimOutcome
         Some("reset" | "already_used") => ResetClaimOutcome::Success,
         Some("not_limited") => ResetClaimOutcome::NothingToReset,
         Some("ineligible" | "no_grant" | "unknown_grant") => ResetClaimOutcome::NoCredit,
+        Some("not_next_grant") => ResetClaimOutcome::NotNextGrant,
+        Some("cooldown") => ResetClaimOutcome::Cooldown,
+        Some("paused") => ResetClaimOutcome::Paused,
+        Some("reset_unconfirmed") => ResetClaimOutcome::ResetUnconfirmed,
+        Some("stamp_indeterminate") => ResetClaimOutcome::StampIndeterminate,
         _ => ResetClaimOutcome::Failed,
     }
 }
@@ -250,28 +313,162 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_grant_by_the_expiry_the_row_listed() {
+    fn finds_each_grant_by_its_id_even_when_expiries_match() {
         let now = Utc.with_ymd_and_hms(2026, 11, 29, 0, 0, 0).unwrap();
         let block = json!({
             "eligible": true,
             "grants": [
                 grant("spent", 0, "2026-12-10T22:00:00Z"),
-                grant("chosen", 1, "2026-12-10T22:00:00.400Z"),
-                grant("later", 1, "2026-12-20T22:00:00Z")
+                grant("first", 1, "2026-12-10T22:00:00Z"),
+                grant("second", 1, "2026-12-10T22:00:00Z")
             ]
         });
         let mut status = ResetGrantStatus::parse(Some(&block)).unwrap();
-        let expiry = Utc.with_ymd_and_hms(2026, 12, 10, 22, 0, 0).unwrap();
 
-        assert_eq!(
-            status
-                .grant_for_expiry(expiry, now)
-                .map(|grant| grant.id.as_str()),
-            Some("chosen")
-        );
-        status.record_claim("chosen", None);
-        assert_eq!(status.grant_for_expiry(expiry, now), None);
+        for id in ["first", "second"] {
+            assert_eq!(
+                status.grant_for_id(id, now).map(|grant| grant.id.as_str()),
+                Some(id)
+            );
+        }
+        assert_eq!(status.grant_for_id("spent", now), None);
+        assert_eq!(status.grant_for_id("missing", now), None);
+        status.record_claim("second", None);
+        assert_eq!(status.grant_for_id("second", now), None);
+        assert!(status.grant_for_id("first", now).is_some());
         assert_eq!(status.metric(now).values[0].number, 1.0);
+    }
+
+    #[test]
+    fn keeps_grant_identity_and_claimability() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 29, 0, 0, 0).unwrap();
+        let block = json!({
+            "eligible": true,
+            "next_grant_id": "second",
+            "grants": [
+                grant("first", 1, "2026-12-10T22:00:00Z"),
+                grant("second", 1, "2026-12-10T22:00:00Z"),
+                {
+                    "id": "paused",
+                    "resets_left": 1,
+                    "ends_at": "2026-12-11T22:00:00Z",
+                    "clears": ["five_hour"],
+                    "usable_now": true,
+                    "paused": true
+                },
+                {
+                    "id": "later",
+                    "resets_left": 1,
+                    "ends_at": "2026-12-12T22:00:00Z",
+                    "type": "weekly",
+                    "usable_now": false
+                },
+                {"id": "sparse", "resets_left": 2, "ends_at": "2026-12-13T22:00:00Z"}
+            ]
+        });
+        let status = ResetGrantStatus::parse(Some(&block)).unwrap();
+        assert_eq!(status.next_grant_id.as_deref(), Some("second"));
+        assert_eq!(status.grants[0].grant_type.as_deref(), Some("full"));
+        assert_eq!(status.grants[4].grant_type, None);
+
+        let resets = status.metric(now).resets;
+        let summary = resets
+            .iter()
+            .map(|entry| {
+                (
+                    entry.grant_id.as_str(),
+                    entry.expires_at.to_rfc3339(),
+                    entry.claimable,
+                    entry.next,
+                    entry.restores.join("+"),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "first",
+                    "2026-12-10T22:00:00+00:00".to_owned(),
+                    true,
+                    false,
+                    "Session+Weekly".to_owned()
+                ),
+                (
+                    "second",
+                    "2026-12-10T22:00:00+00:00".to_owned(),
+                    true,
+                    true,
+                    "Session+Weekly".to_owned()
+                ),
+                (
+                    "paused",
+                    "2026-12-11T22:00:00+00:00".to_owned(),
+                    false,
+                    false,
+                    "Session".to_owned()
+                ),
+                (
+                    "later",
+                    "2026-12-12T22:00:00+00:00".to_owned(),
+                    false,
+                    false,
+                    "Weekly".to_owned()
+                ),
+                (
+                    "sparse",
+                    "2026-12-13T22:00:00+00:00".to_owned(),
+                    true,
+                    false,
+                    String::new()
+                ),
+                (
+                    "sparse",
+                    "2026-12-13T22:00:00+00:00".to_owned(),
+                    true,
+                    false,
+                    String::new()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn names_restored_limits_only_when_every_window_is_known() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 29, 0, 0, 0).unwrap();
+        let block = json!({
+            "eligible": true,
+            "grants": [
+                {
+                    "id": "fable",
+                    "resets_left": 1,
+                    "ends_at": "2026-12-10T22:00:00Z",
+                    "clears": ["seven_day_overage_included"]
+                },
+                {
+                    "id": "unknown",
+                    "resets_left": 1,
+                    "ends_at": "2026-12-11T22:00:00Z",
+                    "clears": ["five_hour", "something_new"]
+                },
+                {
+                    "id": "malformed",
+                    "resets_left": 1,
+                    "ends_at": "2026-12-12T22:00:00Z",
+                    "clears": "five_hour",
+                    "type": 7,
+                    "usable_now": "yes"
+                }
+            ]
+        });
+        let resets = ResetGrantStatus::parse(Some(&block))
+            .unwrap()
+            .metric(now)
+            .resets;
+        assert_eq!(resets[0].restores, ["Fable"]);
+        assert!(resets[1].restores.is_empty());
+        assert!(resets[2].restores.is_empty());
+        assert!(resets[2].claimable);
     }
 
     #[test]
@@ -296,7 +493,23 @@ mod tests {
             ),
             (
                 json!({"result": "unavailable", "reason": "cooldown"}),
-                ResetClaimOutcome::Failed,
+                ResetClaimOutcome::Cooldown,
+            ),
+            (
+                json!({"result": "unavailable", "reason": "paused"}),
+                ResetClaimOutcome::Paused,
+            ),
+            (
+                json!({"result": "not_next_grant"}),
+                ResetClaimOutcome::NotNextGrant,
+            ),
+            (
+                json!({"result": "reset_unconfirmed"}),
+                ResetClaimOutcome::ResetUnconfirmed,
+            ),
+            (
+                json!({"result": "stamp_indeterminate"}),
+                ResetClaimOutcome::StampIndeterminate,
             ),
             (
                 json!({"result": "something_new"}),

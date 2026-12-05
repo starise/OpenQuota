@@ -157,6 +157,7 @@ pub(super) fn map_org_usage(body: &Value) -> Option<Vec<ValueMetric>> {
                     estimated: false,
                 }],
                 expiries_at: Vec::new(),
+                resets: Vec::new(),
             },
             ValueMetric {
                 id: "orgSpend".into(),
@@ -168,6 +169,7 @@ pub(super) fn map_org_usage(body: &Value) -> Option<Vec<ValueMetric>> {
                     estimated: false,
                 }],
                 expiries_at: Vec::new(),
+                resets: Vec::new(),
             },
         ]
     })
@@ -260,6 +262,7 @@ fn seat_credits_metric(snapshots: Option<&serde_json::Map<String, Value>>) -> Op
             estimated: false,
         }],
         expiries_at: Vec::new(),
+        resets: Vec::new(),
     })
 }
 
@@ -281,6 +284,7 @@ fn overage_metric(value: &Value) -> Option<ValueMetric> {
             estimated: false,
         }],
         expiries_at: Vec::new(),
+        resets: Vec::new(),
     })
 }
 

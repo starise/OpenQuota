@@ -169,6 +169,7 @@
     title={label}
     count={Math.max(0, Math.floor(metric.values[0]?.number ?? 0))}
     expiries={metric.expiriesAt}
+    resets={metric.resets ?? []}
     {now}
     {timeFormat}
     top={detailTop}

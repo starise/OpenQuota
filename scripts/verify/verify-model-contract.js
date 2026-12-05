@@ -13,6 +13,7 @@ const contracts = [
   'QuotaWindow',
   'MetricValue',
   'ValueMetric',
+  'ResetEntry',
   'StatusMetric',
   'ProviderNotice',
   'UsagePeriod',

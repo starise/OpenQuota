@@ -363,6 +363,7 @@ fn map_reset_credits(body: &Value, dedicated: Option<&UsageResponse>) -> Option<
             estimated: false,
         }],
         expiries_at,
+        resets: Vec::new(),
     })
 }
 
@@ -399,6 +400,7 @@ fn credits_metric(remaining: f64) -> ValueMetric {
             },
         ],
         expiries_at: Vec::new(),
+        resets: Vec::new(),
     }
 }
 
