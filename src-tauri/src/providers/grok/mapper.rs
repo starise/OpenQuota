@@ -7,6 +7,7 @@ use crate::models::{QuotaFormat, QuotaWindow, StatusMetric, StatusTone};
 use super::{client::GrokResponse, GrokError};
 
 const WEEKLY_PERIOD_TYPE: &str = "USAGE_PERIOD_TYPE_WEEKLY";
+const WEEK_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, PartialEq)]
 pub struct GrokMetrics {
@@ -16,11 +17,10 @@ pub struct GrokMetrics {
 
 #[derive(Debug, PartialEq)]
 struct CreditsConfig {
-    period_type: String,
-    used_percent: f64,
-    period_start: DateTime<Utc>,
-    period_end: DateTime<Utc>,
-    on_demand_cap: f64,
+    period_type: Option<String>,
+    used_percent: Option<f64>,
+    period: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    on_demand_cap_usd: f64,
 }
 
 pub fn map_credits(response: &GrokResponse) -> Result<GrokMetrics, GrokError> {
@@ -29,40 +29,47 @@ pub fn map_credits(response: &GrokResponse) -> Result<GrokMetrics, GrokError> {
     let status_metrics = vec![StatusMetric {
         id: "payAsYouGo".into(),
         label: "Pay as you go".into(),
-        text: if config.on_demand_cap > 0.0 {
-            format!("{} cap", format_units(config.on_demand_cap))
+        text: if config.on_demand_cap_usd > 0.0 {
+            format!("${:.2} cap", config.on_demand_cap_usd)
         } else {
             "Disabled".into()
         },
-        tone: if config.on_demand_cap > 0.0 {
+        tone: if config.on_demand_cap_usd > 0.0 {
             StatusTone::Positive
         } else {
             StatusTone::Neutral
         },
         subtitle: None,
     }];
-    let quotas = (config.period_type == WEEKLY_PERIOD_TYPE)
-        .then(|| QuotaWindow {
-            id: "weekly".into(),
-            label: "Weekly".into(),
-            used_percent: config.used_percent.clamp(0.0, 100.0),
-            resets_at: Some(config.period_end),
-            period_seconds: config
-                .period_end
-                .signed_duration_since(config.period_start)
-                .num_seconds() as u64,
-            format: QuotaFormat::Percent,
-            used_value: None,
-            limit_value: None,
-            unit: None,
-            estimated: false,
-            source_note: None,
-        })
-        .into_iter()
-        .collect();
+    let quotas = weekly_quota(&config).into_iter().collect();
     Ok(GrokMetrics {
         quotas,
         status_metrics,
+    })
+}
+
+/// The weekly meter needs a known usage and a known weekly period; anything less is left out
+/// rather than guessed. A period without a type counts as weekly only when it spans seven days.
+fn weekly_quota(config: &CreditsConfig) -> Option<QuotaWindow> {
+    let used_percent = config.used_percent?;
+    let (period_start, period_end) = config.period?;
+    let period_seconds = period_end.signed_duration_since(period_start).num_seconds();
+    let weekly = match config.period_type.as_deref() {
+        Some(period_type) => period_type == WEEKLY_PERIOD_TYPE,
+        None => period_seconds == WEEK_SECONDS,
+    };
+    weekly.then(|| QuotaWindow {
+        id: "weekly".into(),
+        label: "Weekly".into(),
+        used_percent: used_percent.clamp(0.0, 100.0),
+        resets_at: Some(period_end),
+        period_seconds: period_seconds as u64,
+        format: QuotaFormat::Percent,
+        used_value: None,
+        limit_value: None,
+        unit: None,
+        estimated: false,
+        source_note: None,
     })
 }
 
@@ -94,45 +101,67 @@ fn decode_credits(body: &Value) -> Result<CreditsConfig, GrokError> {
         .get("config")
         .and_then(Value::as_object)
         .ok_or(GrokError::InvalidResponse)?;
-    let period = config
-        .get("currentPeriod")
-        .and_then(Value::as_object)
-        .ok_or(GrokError::InvalidResponse)?;
-    let period_type = period
-        .get("type")
+    let current = config.get("currentPeriod").and_then(Value::as_object);
+    let period_type = current
+        .and_then(|period| period.get("type"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or(GrokError::InvalidResponse)?
-        .to_owned();
-    let period_start = date(period.get("start")).ok_or(GrokError::InvalidResponse)?;
-    let period_end = date(period.get("end")).ok_or(GrokError::InvalidResponse)?;
-    if period_end <= period_start {
+        .map(str::to_owned);
+    let period_start = date(current.and_then(|period| period.get("start")))
+        .or_else(|| date(config.get("billingPeriodStart")));
+    let period_end = date(current.and_then(|period| period.get("end")))
+        .or_else(|| date(config.get("billingPeriodEnd")));
+    let period = match (period_start, period_end) {
+        (Some(start), Some(end)) if end > start => Some((start, end)),
+        (Some(_), Some(_)) => return Err(GrokError::InvalidResponse),
+        _ => None,
+    };
+
+    let reported_percent = match config.get("creditUsagePercent") {
+        Some(value) => Some(finite_number(value).ok_or(GrokError::InvalidResponse)?),
+        None => None,
+    };
+    let on_demand_cap = money_cents(config, "onDemandCap")?;
+    let on_demand_used = money_cents(config, "onDemandUsed")?;
+    // Amounts arrive in cents; convert once.
+    let on_demand_cap_usd = on_demand_cap.unwrap_or_default() / 100.0;
+    let used_percent = reported_percent.or_else(|| {
+        let cap = on_demand_cap.filter(|cap| *cap > 0.0)?;
+        Some(on_demand_used? / cap * 100.0)
+    });
+
+    if used_percent.is_none()
+        && period.is_none()
+        && on_demand_cap.is_none()
+        && on_demand_used.is_none()
+    {
         return Err(GrokError::InvalidResponse);
     }
-
-    let used_percent = match config.get("creditUsagePercent") {
-        Some(value) => finite_number(value).ok_or(GrokError::InvalidResponse)?,
-        None => 0.0,
-    };
-    let on_demand_cap = match config.get("onDemandCap") {
-        Some(value) => {
-            let object = value.as_object().ok_or(GrokError::InvalidResponse)?;
-            match object.get("val") {
-                Some(value) => finite_number(value).ok_or(GrokError::InvalidResponse)?,
-                None => 0.0,
-            }
-        }
-        None => 0.0,
-    };
-
     Ok(CreditsConfig {
         period_type,
         used_percent,
-        period_start,
-        period_end,
-        on_demand_cap,
+        period,
+        on_demand_cap_usd,
     })
+}
+
+/// Reads a `{"val": cents}` amount. An absent object is unknown; a present object without `val`
+/// is the omitted zero of proto-JSON.
+fn money_cents(
+    config: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<f64>, GrokError> {
+    let Some(value) = config.get(key) else {
+        return Ok(None);
+    };
+    let object = value.as_object().ok_or(GrokError::InvalidResponse)?;
+    match object.get("val") {
+        Some(value) => finite_number(value)
+            .map(Some)
+            .ok_or(GrokError::InvalidResponse),
+        None => Ok(Some(0.0)),
+    }
 }
 
 fn date(value: Option<&Value>) -> Option<DateTime<Utc>> {
@@ -148,14 +177,6 @@ fn finite_number(value: &Value) -> Option<f64> {
         .filter(|value: &f64| value.is_finite())
 }
 
-fn format_units(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{value:.0}")
-    } else {
-        value.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use reqwest::StatusCode;
@@ -169,6 +190,10 @@ mod tests {
             status: StatusCode::OK,
             body,
         }
+    }
+
+    fn fixture(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
     }
 
     fn captured() -> Value {
@@ -218,7 +243,7 @@ mod tests {
         )))
         .unwrap();
 
-        assert_eq!(mapped.status_metrics[0].text, "2500 cap");
+        assert_eq!(mapped.status_metrics[0].text, "$25.00 cap");
         assert_eq!(mapped.status_metrics[0].tone, StatusTone::Positive);
     }
 
@@ -236,11 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn omitted_proto_zeroes_are_real_zeroes_and_percent_is_clamped() {
-        let omitted =
-            map_credits(&response(shaped("USAGE_PERIOD_TYPE_WEEKLY", None, None))).unwrap();
-        assert_eq!(omitted.quotas[0].used_percent, 0.0);
-
+    fn percent_is_clamped_to_the_meter_range() {
         let high = map_credits(&response(shaped(
             "USAGE_PERIOD_TYPE_WEEKLY",
             Some(json!(150)),
@@ -248,6 +269,52 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(high.quotas[0].used_percent, 100.0);
+    }
+
+    #[test]
+    fn billing_period_fields_stand_in_for_the_current_period() {
+        let mapped = map_credits(&response(fixture(include_str!(
+            "fixtures/credits_billing_period.json"
+        ))))
+        .unwrap();
+
+        assert_eq!(mapped.quotas.len(), 1);
+        assert_eq!(mapped.quotas[0].used_percent, 40.0);
+        assert_eq!(mapped.quotas[0].period_seconds, 7 * 24 * 60 * 60);
+        assert_eq!(mapped.status_metrics[0].text, "Disabled");
+    }
+
+    #[test]
+    fn percent_only_payload_keeps_the_card_without_a_meter() {
+        let mapped = map_credits(&response(fixture(include_str!(
+            "fixtures/credits_percent_only.json"
+        ))))
+        .unwrap();
+
+        assert!(mapped.quotas.is_empty());
+        assert_eq!(mapped.status_metrics[0].text, "Disabled");
+    }
+
+    #[test]
+    fn missing_percent_is_derived_from_on_demand_usage() {
+        let mapped = map_credits(&response(fixture(include_str!(
+            "fixtures/credits_on_demand.json"
+        ))))
+        .unwrap();
+
+        assert_eq!(mapped.quotas[0].used_percent, 20.0);
+        assert_eq!(mapped.status_metrics[0].text, "$25.00 cap");
+    }
+
+    #[test]
+    fn period_only_payload_does_not_invent_usage() {
+        let mapped = map_credits(&response(fixture(include_str!(
+            "fixtures/credits_period_only.json"
+        ))))
+        .unwrap();
+
+        assert!(mapped.quotas.is_empty());
+        assert_eq!(mapped.status_metrics[0].text, "Disabled");
     }
 
     #[test]
