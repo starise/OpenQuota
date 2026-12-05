@@ -7,7 +7,7 @@ mod supplement;
 
 pub use catalog::PricingCatalog;
 pub use model_pricing::ModelPricing;
-pub use rates::{ModelRates, TokenBreakdown};
+pub use rates::{ModelRates, RateTier, TokenBreakdown};
 pub use store::PricingStore;
 pub use supplement::PricingSupplement;
 
@@ -22,7 +22,7 @@ pub fn test_bundled_pricing() -> ModelPricing {
     let entries = |values: &[(&str, ModelRates)]| {
         values
             .iter()
-            .map(|(model, rates)| ((*model).to_owned(), *rates))
+            .map(|(model, rates)| ((*model).to_owned(), rates.clone()))
             .collect()
     };
     ModelPricing::new(

@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 
 use crate::{
     models::UsageHistory,
-    pricing::{ModelPricing, ModelRates, TokenBreakdown},
+    pricing::{ModelPricing, ModelRates, RateTier, TokenBreakdown},
     storage::Storage,
 };
 
@@ -539,9 +539,10 @@ fn estimate_cost(event: &TokenEvent, pricing: &ModelPricing) -> Option<f64> {
         .filter(|base| !base.is_empty());
     let rate_model = fast_base.unwrap_or(canonical);
     let base_rates = pricing.resolve(rate_model);
+    let has_base_rates = base_rates.is_some();
     let rates = base_rates.or_else(|| pricing.resolve(model))?;
     let applies_fast_tier = if fast_base.is_some() {
-        base_rates.is_some()
+        has_base_rates
     } else {
         event.is_fast
     };
@@ -550,16 +551,17 @@ fn estimate_cost(event: &TokenEvent, pricing: &ModelPricing) -> Option<f64> {
 
 fn codex_cost(mut rates: ModelRates, event: &TokenEvent, model: &str, fast_tier: bool) -> f64 {
     if let Some((input, output, cache_read)) = codex_long_context_rates(model) {
-        rates.input_above_200k_per_million = Some(input);
-        rates.output_above_200k_per_million = Some(output);
-        rates.cache_read_above_200k_per_million = Some(cache_read);
-        rates.long_context_threshold_tokens = 272_000;
+        rates.tiers = vec![RateTier {
+            input_per_million: Some(input),
+            output_per_million: Some(output),
+            cache_read_per_million: Some(cache_read),
+            ..RateTier::new(272_000)
+        }];
     }
     if codex_model_has_no_cache_discount(model) || !rates.cache_read_is_explicit {
-        rates.cache_read_per_million = rates.input_per_million;
-        rates.cache_read_above_200k_per_million = rates.input_above_200k_per_million;
+        rates.without_cache_discount();
     }
-    rates.fast_multiplier = codex_priority_multiplier(model, rates);
+    rates.fast_multiplier = codex_priority_multiplier(model, &rates);
     rates.cost_dollars(
         TokenBreakdown {
             input: event.input.saturating_sub(event.cached),
@@ -572,7 +574,7 @@ fn codex_cost(mut rates: ModelRates, event: &TokenEvent, model: &str, fast_tier:
     )
 }
 
-fn codex_priority_multiplier(model: &str, rates: ModelRates) -> f64 {
+fn codex_priority_multiplier(model: &str, rates: &ModelRates) -> f64 {
     match dated_base_model(model) {
         "gpt-5.5" | "gpt-5.5-pro" => 2.5,
         "gpt-5.4" | "gpt-5.4-pro" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => 2.0,
@@ -1178,7 +1180,7 @@ mod tests {
         catalog_rates.fast_multiplier = 3.0;
 
         for model in ["gpt-5.5", "gpt-5.5-pro-20260423"] {
-            assert_eq!(codex_priority_multiplier(model, catalog_rates), 2.5);
+            assert_eq!(codex_priority_multiplier(model, &catalog_rates), 2.5);
         }
         for model in [
             "gpt-5.4",
@@ -1188,17 +1190,17 @@ mod tests {
             "gpt-5.6-luna",
         ] {
             assert_eq!(
-                codex_priority_multiplier(model, catalog_rates),
+                codex_priority_multiplier(model, &catalog_rates),
                 2.0,
                 "{model}"
             );
         }
         assert_eq!(
-            codex_priority_multiplier("future-model", catalog_rates),
+            codex_priority_multiplier("future-model", &catalog_rates),
             3.0
         );
         assert_eq!(
-            codex_priority_multiplier("future-model", ModelRates::new(2.0, 8.0)),
+            codex_priority_multiplier("future-model", &ModelRates::new(2.0, 8.0)),
             2.0
         );
     }

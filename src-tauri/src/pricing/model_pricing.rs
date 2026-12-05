@@ -40,13 +40,13 @@ impl ModelPricing {
             .memo
             .lock()
             .ok()
-            .and_then(|memo| memo.get(model).copied())
+            .and_then(|memo| memo.get(model).cloned())
         {
             return cached;
         }
         let resolved = self.resolve_uncached(model);
         if let Ok(mut memo) = self.memo.lock() {
-            memo.insert(model.to_owned(), resolved);
+            memo.insert(model.to_owned(), resolved.clone());
         }
         resolved
     }
@@ -91,7 +91,7 @@ impl ModelPricing {
     }
 
     fn exact_current(&self, name: &str) -> Option<ModelRates> {
-        self.supplement.pricing.get(name).copied().or_else(|| {
+        self.supplement.pricing.get(name).cloned().or_else(|| {
             self.primary
                 .find_exact(name)
                 .or_else(|| self.secondary.find_exact(name))
@@ -127,7 +127,7 @@ impl ModelPricing {
 
     fn base_entry<'a>(&'a self, base: &'a str) -> Option<(&'a str, ModelRates)> {
         if let Some(rates) = self.supplement.pricing.get(base) {
-            return Some((base, *rates));
+            return Some((base, rates.clone()));
         }
         self.primary
             .find_exact(base)
@@ -160,14 +160,14 @@ mod tests {
             PricingCatalog {
                 entries: primary
                     .iter()
-                    .map(|(name, rates)| ((*name).to_owned(), *rates))
+                    .map(|(name, rates)| ((*name).to_owned(), rates.clone()))
                     .collect::<HashMap<_, _>>(),
                 retrieved_at: None,
             },
             PricingCatalog {
                 entries: secondary
                     .iter()
-                    .map(|(name, rates)| ((*name).to_owned(), *rates))
+                    .map(|(name, rates)| ((*name).to_owned(), rates.clone()))
                     .collect::<HashMap<_, _>>(),
                 retrieved_at: None,
             },

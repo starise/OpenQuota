@@ -32,6 +32,9 @@ const LITELLM_URL: &str =
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const SUPPLEMENT_URL: &str = "https://raw.githubusercontent.com/starise/OpenQuota/main/src-tauri/resources/pricing_supplement.json";
 const LAST_KNOWN_FILE: &str = "last_known.json";
+/// Revision of the compact catalog cache. A catalog cached under another revision is fetched
+/// again without its ETag, so data the older decoder dropped is restored.
+const CATALOG_CACHE_FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +71,8 @@ struct SourceState {
     fetched_at: Option<DateTime<Utc>>,
     failed_at: Option<DateTime<Utc>>,
     url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_format: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -316,6 +321,9 @@ impl PricingStore {
             *state = SourceState::default();
         }
         state.url.get_or_insert_with(|| source.url().to_owned());
+        if source != SourceId::Supplement {
+            state.catalog_format = Some(CATALOG_CACHE_FORMAT);
+        }
         let response = self.http.fetch(source.url(), state.etag.as_deref())?;
         crate::app_debug!(
             "http",
@@ -359,10 +367,12 @@ impl PricingStore {
 }
 
 fn source_changed(source: SourceId, state: &SourceState) -> bool {
-    match state.url.as_deref() {
+    let url_changed = match state.url.as_deref() {
         Some(url) => url != source.url(),
         None => source == SourceId::Supplement,
-    }
+    };
+    url_changed
+        || (source != SourceId::Supplement && state.catalog_format != Some(CATALOG_CACHE_FORMAT))
 }
 
 fn is_due(source: SourceId, state: &SourceState, now: DateTime<Utc>) -> bool {
@@ -555,6 +565,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::pricing::TokenBreakdown;
 
     #[derive(Default)]
     struct StubHttp {
@@ -833,8 +844,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 7, 15, 10, 0, 0).unwrap();
         let fetched_at = now.to_rfc3339();
         let states = serde_json::json!({
-            "litellm": { "etag": "\"lite-v1\"", "fetched_at": fetched_at, "url": LITELLM_URL },
-            "models_dev": { "etag": "\"models-v1\"", "fetched_at": fetched_at, "url": MODELS_DEV_URL },
+            "litellm": { "etag": "\"lite-v1\"", "fetched_at": fetched_at, "url": LITELLM_URL, "catalog_format": CATALOG_CACHE_FORMAT },
+            "models_dev": { "etag": "\"models-v1\"", "fetched_at": fetched_at, "url": MODELS_DEV_URL, "catalog_format": CATALOG_CACHE_FORMAT },
             "supplement": { "etag": "\"old-v1\"", "fetched_at": fetched_at, "failed_at": fetched_at, "url": "https://raw.githubusercontent.com/deviffyy/OpenQuota/main/src-tauri/resources/pricing_supplement.json" }
         });
         fs::write(
@@ -875,6 +886,67 @@ mod tests {
             serde_json::from_slice(&fs::read(state_file(directory.path())).unwrap()).unwrap();
         assert_eq!(saved_states["supplement"]["url"], SUPPLEMENT_URL);
         assert!(saved_states["supplement"]["etag"].is_null());
+    }
+
+    #[test]
+    fn catalogs_cached_before_any_threshold_tiers_refetch_without_the_old_etag() {
+        let directory = tempdir().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 10, 0, 0).unwrap();
+        let fetched_at = now.to_rfc3339();
+        let states = serde_json::json!({
+            "litellm": { "etag": "\"lite-v1\"", "fetched_at": fetched_at, "url": LITELLM_URL },
+            "models_dev": { "etag": "\"models-v1\"", "fetched_at": fetched_at, "url": MODELS_DEV_URL },
+            "supplement": { "etag": "\"supplement-v1\"", "fetched_at": fetched_at, "url": SUPPLEMENT_URL }
+        });
+        fs::write(
+            state_file(directory.path()),
+            serde_json::to_vec(&states).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join(SourceId::Litellm.file_name()),
+            br#"{"models":{"tiered-model":{"i":1,"o":2,"cw":1,"cr":0.1,"ia":2}}}"#,
+        )
+        .unwrap();
+
+        let http = Arc::new(StubHttp::default());
+        http.push(response(
+            br#"{"tiered-model":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002,"input_cost_per_token_above_100k_tokens":0.000005}}"#,
+        ));
+        http.push(response(
+            br#"{"x":{"models":{"secondary-model":{"cost":{"input":1,"output":2}}}}}"#,
+        ));
+        let store = PricingStore::with_dependencies(
+            directory.path().to_path_buf(),
+            bundled(),
+            http.clone(),
+            Arc::new(move || now),
+        )
+        .unwrap();
+        let tokens = TokenBreakdown {
+            input: 150_000,
+            ..TokenBreakdown::default()
+        };
+        let cost = |store: &PricingStore| {
+            store
+                .snapshot()
+                .estimated_cost_dollars("tiered-model", tokens, true)
+                .unwrap()
+        };
+        assert!((cost(&store) - 0.15).abs() < 0.000_001);
+
+        store.refresh_due();
+
+        assert_eq!(
+            http.requests.lock().unwrap().as_slice(),
+            &[
+                (LITELLM_URL.to_owned(), None),
+                (MODELS_DEV_URL.to_owned(), None)
+            ]
+        );
+        assert!((cost(&store) - 0.75).abs() < 0.000_001);
+        store.refresh_due();
+        assert_eq!(http.request_count(), 2);
     }
 
     #[test]
