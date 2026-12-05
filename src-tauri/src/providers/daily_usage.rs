@@ -88,7 +88,6 @@ impl DailyUsageAccumulator {
     }
 
     /// Adds usage whose dollar cost was recorded exactly by the source.
-    #[allow(dead_code)]
     pub fn add_exact(&mut self, date: NaiveDate, tokens: u64, cost: f64, model: &str) {
         self.add_internal(date, tokens, Some(cost), model, None, false);
     }
