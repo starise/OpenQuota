@@ -190,7 +190,12 @@ fn required_response(
 mod tests {
     use std::{
         collections::HashMap,
-        sync::{Arc, Mutex},
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
         time::Duration,
     };
 
@@ -318,6 +323,101 @@ mod tests {
         .refresh()
         .unwrap_err();
         assert_eq!(rate_limited.kind(), ProviderErrorKind::RateLimited);
+    }
+
+    /// Serves `status` for every request and counts the hits.
+    fn serve_counting(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (url, hits)
+    }
+
+    fn two_hosts(
+        first: (u16, &'static str),
+        second: (u16, &'static str),
+    ) -> (KimiProvider, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (first_url, first_hits) = serve_counting(first.0, first.1);
+        let (second_url, second_hits) = serve_counting(second.0, second.1);
+        let provider = KimiProvider::with_dependencies(
+            auth(Some("secret")),
+            KimiClient::for_test_hosts(&[&first_url, &second_url], Duration::from_secs(1)),
+        );
+        (provider, first_hits, second_hits)
+    }
+
+    #[test]
+    fn international_key_succeeds_on_first_host() {
+        let (provider, first, second) = two_hosts((200, QUOTA_BODY), (401, "{}"));
+        assert!(provider.refresh().is_ok());
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn rejected_key_retries_other_host_and_remembers_it() {
+        let (provider, first, second) = two_hosts((401, "{}"), (200, QUOTA_BODY));
+        assert!(provider.refresh().is_ok());
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+
+        assert!(provider.refresh().is_ok());
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn forbidden_on_first_host_also_retries() {
+        let (provider, _, second) = two_hosts((403, "{}"), (200, QUOTA_BODY));
+        assert!(provider.refresh().is_ok());
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn key_rejected_by_both_hosts_is_invalid() {
+        let (provider, first, second) = two_hosts((401, "{}"), (401, "{}"));
+        let error = provider.refresh().unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Authentication);
+        assert_eq!(first.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn non_auth_failures_do_not_switch_host() {
+        for status in [429, 500, 503] {
+            let (provider, first, second) = two_hosts((status, "{}"), (200, QUOTA_BODY));
+            assert!(provider.refresh().is_err());
+            assert_eq!(first.load(Ordering::SeqCst), 1);
+            assert_eq!(second.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn transport_failure_does_not_switch_host() {
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_url = format!("http://{}", dead.local_addr().unwrap());
+        drop(dead);
+        let (second_url, second) = serve_counting(200, QUOTA_BODY);
+        let provider = KimiProvider::with_dependencies(
+            auth(Some("secret")),
+            KimiClient::for_test_hosts(&[&dead_url, &second_url], Duration::from_secs(1)),
+        );
+        let error = provider.refresh().unwrap_err();
+        assert_eq!(error.kind(), ProviderErrorKind::Network);
+        assert_eq!(second.load(Ordering::SeqCst), 0);
     }
 
     #[test]
