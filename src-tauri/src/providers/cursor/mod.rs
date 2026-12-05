@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::{
     models::{
         MetricDefinition, MetricSection, ProviderDefinition, ProviderLink, ProviderSnapshot,
-        UsageHistory, UsagePeriodSelection,
+        QuotaWindow, UsageHistory, UsagePeriodSelection,
     },
     pricing::PricingStore,
 };
@@ -23,8 +23,8 @@ use self::{
     client::{CursorClient, CursorResponse},
     csv::parse_usage_csv,
     mapper::{
-        map_live_usage, map_request_usage, map_summary_usage, request_fallback,
-        stripe_balance_cents, usage_history, PlanUsageFacts,
+        map_live_usage, map_request_usage, map_summary_usage, map_unified_usage, request_fallback,
+        stripe_balance_cents, unified_weekly_pool, usage_history, PlanUsageFacts,
     },
 };
 
@@ -196,23 +196,28 @@ impl CursorProvider {
         let usage = json_object(&usage_response)?;
         let current_token = auth.access_token.as_deref().unwrap_or(&access_token);
         let (plan_name, plan_unavailable) = self.fetch_plan_name(current_token);
+        let unified_pool = self.fetch_unified_pool(current_token, now);
 
-        if let Some(message) = request_fallback(&usage, plan_name.as_deref(), plan_unavailable) {
-            let mapped = self.usage_summary_and_request_result(
-                current_token,
-                plan_name.as_deref(),
-                message,
-            )?;
-            let history = self.fetch_usage_history(current_token, now);
-            return Ok(snapshot(mapped, history, Vec::new(), now));
-        }
-        if PlanUsageFacts::new(&usage).should_try_generic_request_fallback() {
-            if let Ok(mapped) = self.request_based_result(
-                current_token,
-                plan_name.as_deref(),
-                "Cursor request-based usage data unavailable. Try again later.",
-            ) {
-                return Ok(snapshot(mapped, UsageHistory::default(), Vec::new(), now));
+        if unified_pool.is_none() {
+            if let Some(message) = request_fallback(&usage, plan_name.as_deref(), plan_unavailable)
+            {
+                let mapped = self.usage_summary_and_request_result(
+                    current_token,
+                    plan_name.as_deref(),
+                    message,
+                )?;
+                let history = self.fetch_usage_history(current_token, now);
+                return Ok(snapshot(mapped, history, Vec::new(), now));
+            }
+            if PlanUsageFacts::new(&usage).should_try_generic_request_fallback() {
+                if let Ok(mapped) = self.request_based_result(
+                    current_token,
+                    plan_name.as_deref(),
+                    "Cursor request-based usage data unavailable. Try again later.",
+                ) {
+                    let history = self.fetch_usage_history(current_token, now);
+                    return Ok(snapshot(mapped, history, Vec::new(), now));
+                }
             }
         }
 
@@ -229,14 +234,36 @@ impl CursorProvider {
             .flatten()
             .filter(|response| response.status.is_success())
             .and_then(|response| response.json());
-        let mapped = map_live_usage(
-            &usage,
-            plan_name.as_deref(),
-            credits.as_ref(),
-            stripe_balance_cents(stripe.as_ref()),
-        )?;
+        let stripe_cents = stripe_balance_cents(stripe.as_ref());
+        let mapped = match unified_pool {
+            Some(pool) => map_unified_usage(
+                pool,
+                &usage,
+                plan_name.as_deref(),
+                credits.as_ref(),
+                stripe_cents,
+            ),
+            None => map_live_usage(&usage, plan_name.as_deref(), credits.as_ref(), stripe_cents)?,
+        };
         let history = self.fetch_usage_history(current_token, now);
         Ok(snapshot(mapped, history, Vec::new(), now))
+    }
+
+    /// Unified Cursor, X and Grok accounts draw from one weekly pool instead of the
+    /// monthly plan quota. Any failure keeps the ordinary account path.
+    fn fetch_unified_pool(
+        &self,
+        access_token: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Option<QuotaWindow> {
+        let status = self
+            .client
+            .fetch_sand_usage(access_token)
+            .ok()
+            .flatten()
+            .filter(|response| response.status.is_success())
+            .and_then(|response| response.json())?;
+        unified_weekly_pool(&status, now)
     }
 
     fn fetch_usage_with_retry(
@@ -292,18 +319,27 @@ impl CursorProvider {
         if should_logout(Some(&body)) {
             return Err(CursorError::SessionExpired);
         }
-        let access_token = body
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned);
-        if let Some(access_token) = access_token {
-            if auth.save_access_token(access_token.clone()).is_err() {
+        let token = |key: &str| {
+            body.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned)
+        };
+        let rotated_refresh = token("refresh_token")
+            .filter(|token| auth.refresh_token.as_deref().map(str::trim) != Some(token.as_str()));
+        if let Some(access_token) = token("access_token") {
+            if auth
+                .save_tokens(access_token.clone(), rotated_refresh.clone())
+                .is_err()
+            {
                 auth.access_token = Some(access_token.clone());
+                if rotated_refresh.is_some() {
+                    auth.refresh_token = rotated_refresh;
+                }
                 crate::app_error!(
                     "auth:cursor",
-                    "failed to persist rotated access token; using it for this session only"
+                    "failed to persist rotated Cursor tokens; using them for this session only"
                 );
             }
             crate::app_info!("auth:cursor", "token refresh succeeded");
@@ -547,7 +583,7 @@ mod tests {
         let recorded = requests.clone();
         thread::spawn(move || {
             let mut usage_calls = 0;
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
@@ -614,12 +650,16 @@ mod tests {
     }
 
     fn enterprise_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        fallback_server("Enterprise")
+    }
+
+    fn fallback_server(plan_name: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
         thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
@@ -641,7 +681,7 @@ mod tests {
                 } else if path.starts_with("/plan") {
                     (
                         "application/json",
-                        r#"{"planInfo":{"planName":"Enterprise"}}"#.to_owned(),
+                        serde_json::json!({"planInfo": {"planName": plan_name}}).to_string(),
                     )
                 } else if path.starts_with("/summary") {
                     (
@@ -667,6 +707,163 @@ mod tests {
             }
         });
         (base, requests)
+    }
+
+    fn token_server(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        thread::spawn(move || {
+            for body in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or_default();
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, rest)| {
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        rest.len() >= length
+                    });
+                    if read == 0 || complete {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request);
+                let request_body = text.split_once("\r\n\r\n").map(|(_, rest)| rest);
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(request_body.unwrap_or_default().to_owned());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (base, bodies)
+    }
+
+    fn sqlite_state(path: &std::path::Path, access: &str, refresh: &str) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO ItemTable (key, value) VALUES
+                 ('cursorAuth/accessToken', ?1), ('cursorAuth/refreshToken', ?2)",
+                [access, refresh],
+            )
+            .unwrap();
+    }
+
+    fn stored(path: &std::path::Path, key: &str) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT value FROM ItemTable WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn rotated_refresh_token_is_saved_with_the_access_token_and_used_next() {
+        let directory = tempdir().unwrap();
+        let database = directory.path().join("state.vscdb");
+        let old_access = jwt("google-oauth2|user_abc123");
+        sqlite_state(&database, &old_access, "refresh-one");
+        let first_access = jwt("google-oauth2|first");
+        let second_access = jwt("google-oauth2|second");
+        let (base, bodies) = token_server(vec![
+            serde_json::json!({"access_token": first_access, "refresh_token": "refresh-two"})
+                .to_string(),
+            serde_json::json!({"access_token": second_access}).to_string(),
+        ]);
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
+        let provider = CursorProvider {
+            pricing,
+            client: CursorClient::with_endpoints(Endpoints {
+                refresh: format!("{base}/token"),
+                ..Endpoints::default()
+            })
+            .unwrap(),
+        };
+        let mut auth = CursorAuthState {
+            access_token: Some(old_access),
+            refresh_token: Some("refresh-one".into()),
+            source: CursorAuthSource::Sqlite(database.clone()),
+        };
+
+        provider.refresh_access_token(&mut auth).unwrap();
+
+        assert_eq!(stored(&database, "cursorAuth/accessToken"), first_access);
+        assert_eq!(stored(&database, "cursorAuth/refreshToken"), "refresh-two");
+        assert_eq!(auth.refresh_token.as_deref(), Some("refresh-two"));
+
+        provider.refresh_access_token(&mut auth).unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        let sent = |index: usize| {
+            serde_json::from_str::<serde_json::Value>(&bodies[index]).unwrap()["refresh_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(sent(0), "refresh-one");
+        assert_eq!(sent(1), "refresh-two");
+        assert_eq!(stored(&database, "cursorAuth/accessToken"), second_access);
+        assert_eq!(stored(&database, "cursorAuth/refreshToken"), "refresh-two");
+    }
+
+    #[test]
+    fn rotated_refresh_token_is_kept_in_memory_when_the_source_cannot_be_written() {
+        let directory = tempdir().unwrap();
+        let (base, bodies) = token_server(vec![
+            serde_json::json!({"access_token": jwt("google-oauth2|first"), "refresh_token": "refresh-two"})
+                .to_string(),
+            serde_json::json!({"access_token": jwt("google-oauth2|second")}).to_string(),
+        ]);
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
+        let provider = CursorProvider {
+            pricing,
+            client: CursorClient::with_endpoints(Endpoints {
+                refresh: format!("{base}/token"),
+                ..Endpoints::default()
+            })
+            .unwrap(),
+        };
+        let mut auth = CursorAuthState {
+            access_token: Some(jwt("google-oauth2|old")),
+            refresh_token: Some("refresh-one".into()),
+            // A directory cannot be opened as a SQLite database, forcing persistence to fail.
+            source: CursorAuthSource::Sqlite(directory.path().to_path_buf()),
+        };
+
+        provider.refresh_access_token(&mut auth).unwrap();
+        provider.refresh_access_token(&mut auth).unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies[1].contains("\"refresh-two\""));
     }
 
     #[test]
@@ -729,6 +926,7 @@ mod tests {
             usage_summary: format!("{base}/summary"),
             stripe: format!("{base}/stripe"),
             csv: format!("{base}/csv"),
+            sand_usage: format!("{base}/sand"),
         };
         let pricing = Arc::new(
             PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
@@ -785,6 +983,7 @@ mod tests {
             usage_summary: format!("{base}/summary"),
             stripe: format!("{base}/stripe"),
             csv: format!("{base}/csv"),
+            sand_usage: format!("{base}/sand"),
         };
         let pricing = Arc::new(
             PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
@@ -807,6 +1006,149 @@ mod tests {
         assert!(snapshot.warnings.is_empty());
     }
 
+    fn unified_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0_u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or_default();
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_owned();
+                recorded.lock().unwrap().push(path.clone());
+                let (content_type, body) = if path.starts_with("/usage") {
+                    (
+                        "application/json",
+                        r#"{"enabled":true,"billingCycleStart":1782864000000,"billingCycleEnd":1785542400000,"planUsage":{"limit":40000,"remaining":8000,"totalPercentUsed":80,"autoPercentUsed":70,"apiPercentUsed":10},"spendLimitUsage":{"individualLimit":10000,"individualRemaining":7500}}"#,
+                    )
+                } else if path.starts_with("/plan") {
+                    ("application/json", r#"{"planInfo":{"planName":"pro"}}"#)
+                } else if path.starts_with("/sand") {
+                    (
+                        "application/json",
+                        r#"{"isUnified":true,"usagePercent":42,"hasNonZeroIncludedLimit":true,"includedLimitZero":false,"currentPeriodStart":"2026-07-13T00:00:00Z","nextResetTimestampUtc":"2026-07-20T00:00:00Z"}"#,
+                    )
+                } else if path.starts_with("/credits") {
+                    ("application/json", r#"{"hasCreditGrants":false}"#)
+                } else if path.starts_with("/stripe") {
+                    ("application/json", r#"{"customerBalance":-1000}"#)
+                } else {
+                    (
+                        "text/csv",
+                        "Date,Model,Input (w/o Cache Write),Output Tokens\n2026-07-15T12:00:00Z,composer-1,100,0",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (base, requests)
+    }
+
+    #[test]
+    fn unified_account_shows_the_shared_weekly_pool() {
+        let directory = tempdir().unwrap();
+        let (base, requests) = unified_server();
+        let endpoints = Endpoints {
+            usage: format!("{base}/usage"),
+            plan: format!("{base}/plan"),
+            credits: format!("{base}/credits"),
+            refresh: format!("{base}/token"),
+            rest_usage: format!("{base}/rest"),
+            usage_summary: format!("{base}/summary"),
+            stripe: format!("{base}/stripe"),
+            csv: format!("{base}/csv"),
+            sand_usage: format!("{base}/sand"),
+        };
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
+        let provider = CursorProvider {
+            pricing,
+            client: CursorClient::with_endpoints(endpoints).unwrap(),
+        };
+        let auth = CursorAuthState {
+            access_token: Some(jwt("google-oauth2|unified-user")),
+            refresh_token: None,
+            source: CursorAuthSource::Sqlite(directory.path().join("unused.db")),
+        };
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+
+        let snapshot = provider.refresh_with_auth(auth, now).unwrap();
+
+        assert_eq!(
+            snapshot
+                .quotas
+                .iter()
+                .map(|quota| quota.id.as_str())
+                .collect::<Vec<_>>(),
+            ["usage", "onDemand"]
+        );
+        let pool = &snapshot.quotas[0];
+        assert_eq!(pool.label, "Weekly");
+        assert_eq!(pool.used_percent, 42.0);
+        assert_eq!(pool.period_seconds, 7 * 24 * 60 * 60);
+        assert_eq!(
+            pool.resets_at,
+            Some(Utc.with_ymd_and_hms(2026, 7, 20, 0, 0, 0).unwrap())
+        );
+        assert_eq!(snapshot.value_metrics[0].id, "credits");
+        assert_eq!(snapshot.usage.today.as_ref().unwrap().tokens, 100);
+        assert!(requests.lock().unwrap().iter().any(|path| path == "/sand"));
+    }
+
+    #[test]
+    fn generic_request_fallback_keeps_csv_history() {
+        let directory = tempdir().unwrap();
+        let (base, requests) = fallback_server("pro plan");
+        let endpoints = Endpoints {
+            usage: format!("{base}/usage"),
+            plan: format!("{base}/plan"),
+            credits: format!("{base}/credits"),
+            refresh: format!("{base}/token"),
+            rest_usage: format!("{base}/rest"),
+            usage_summary: format!("{base}/summary"),
+            stripe: format!("{base}/stripe"),
+            csv: format!("{base}/csv"),
+            sand_usage: format!("{base}/sand"),
+        };
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
+        let provider = CursorProvider {
+            pricing,
+            client: CursorClient::with_endpoints(endpoints).unwrap(),
+        };
+        let auth = CursorAuthState {
+            access_token: Some(jwt("google-oauth2|request-user")),
+            refresh_token: None,
+            source: CursorAuthSource::Sqlite(directory.path().join("unused.db")),
+        };
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+
+        let snapshot = provider.refresh_with_auth(auth, now).unwrap();
+
+        assert_eq!(snapshot.quotas[0].id, "requests");
+        assert_eq!(snapshot.quotas[0].used_value, Some(37.0));
+        assert_eq!(snapshot.usage.today.as_ref().unwrap().tokens, 100);
+        let requests = requests.lock().unwrap();
+        assert!(!requests.iter().any(|path| path == "/summary"));
+        assert!(requests.iter().any(|path| path.starts_with("/csv?")));
+    }
+
     #[test]
     fn enterprise_fallback_combines_summary_requests_and_csv_history() {
         let directory = tempdir().unwrap();
@@ -820,6 +1162,7 @@ mod tests {
             usage_summary: format!("{base}/summary"),
             stripe: format!("{base}/stripe"),
             csv: format!("{base}/csv"),
+            sand_usage: format!("{base}/sand"),
         };
         let pricing = Arc::new(
             PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),

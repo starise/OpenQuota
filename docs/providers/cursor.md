@@ -15,6 +15,10 @@ OpenQuota tracks plan usage from the Cursor account already signed in on your co
 | Today / Yesterday / Last 30 Days | Tokens and estimated spend from Cursor's usage export |
 | Usage Trend                      | Recent exported usage over time                       |
 
+A unified account (Cursor, X and Grok merged) draws from one weekly included pool. Its Total Usage
+row reads Weekly, shows that pool, and resets with it. Auto Usage, API Usage and Requests are not
+shown for these accounts.
+
 ## Sign-in and local data
 
 Sign in through the Cursor app or run `agent login`. OpenQuota can read the Agent CLI login file,
