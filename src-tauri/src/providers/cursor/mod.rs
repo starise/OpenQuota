@@ -212,7 +212,8 @@ impl CursorProvider {
                 plan_name.as_deref(),
                 "Cursor request-based usage data unavailable. Try again later.",
             ) {
-                return Ok(snapshot(mapped, UsageHistory::default(), Vec::new(), now));
+                let history = self.fetch_usage_history(current_token, now);
+                return Ok(snapshot(mapped, history, Vec::new(), now));
             }
         }
 
@@ -623,6 +624,10 @@ mod tests {
     }
 
     fn enterprise_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        fallback_server("Enterprise")
+    }
+
+    fn fallback_server(plan_name: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -650,7 +655,7 @@ mod tests {
                 } else if path.starts_with("/plan") {
                     (
                         "application/json",
-                        r#"{"planInfo":{"planName":"Enterprise"}}"#.to_owned(),
+                        serde_json::json!({"planInfo": {"planName": plan_name}}).to_string(),
                     )
                 } else if path.starts_with("/summary") {
                     (
@@ -971,6 +976,44 @@ mod tests {
 
         assert_eq!(snapshot.plan.as_deref(), Some("Pro Plan"));
         assert!(snapshot.warnings.is_empty());
+    }
+
+    #[test]
+    fn generic_request_fallback_keeps_csv_history() {
+        let directory = tempdir().unwrap();
+        let (base, requests) = fallback_server("pro plan");
+        let endpoints = Endpoints {
+            usage: format!("{base}/usage"),
+            plan: format!("{base}/plan"),
+            credits: format!("{base}/credits"),
+            refresh: format!("{base}/token"),
+            rest_usage: format!("{base}/rest"),
+            usage_summary: format!("{base}/summary"),
+            stripe: format!("{base}/stripe"),
+            csv: format!("{base}/csv"),
+        };
+        let pricing = Arc::new(
+            PricingStore::new_without_refresh_for_test(directory.path().join("pricing")).unwrap(),
+        );
+        let provider = CursorProvider {
+            pricing,
+            client: CursorClient::with_endpoints(endpoints).unwrap(),
+        };
+        let auth = CursorAuthState {
+            access_token: Some(jwt("google-oauth2|request-user")),
+            refresh_token: None,
+            source: CursorAuthSource::Sqlite(directory.path().join("unused.db")),
+        };
+        let now = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+
+        let snapshot = provider.refresh_with_auth(auth, now).unwrap();
+
+        assert_eq!(snapshot.quotas[0].id, "requests");
+        assert_eq!(snapshot.quotas[0].used_value, Some(37.0));
+        assert_eq!(snapshot.usage.today.as_ref().unwrap().tokens, 100);
+        let requests = requests.lock().unwrap();
+        assert!(!requests.iter().any(|path| path == "/summary"));
+        assert!(requests.iter().any(|path| path.starts_with("/csv?")));
     }
 
     #[test]
