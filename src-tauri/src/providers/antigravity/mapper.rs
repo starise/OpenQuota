@@ -74,27 +74,26 @@ pub fn parse_quota_summary(value: &Value) -> Option<Vec<QuotaWindow>> {
             .map(|date| date.to_utc());
         found.insert(id.to_owned(), (fraction, reset));
     }
-    Some(
-        BUCKETS
-            .iter()
-            .filter_map(|(bucket_id, quota_id, label, period_seconds)| {
-                let (remaining, resets_at) = found.get(*bucket_id)?;
-                Some(QuotaWindow {
-                    id: (*quota_id).into(),
-                    label: (*label).into(),
-                    used_percent: ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).round(),
-                    resets_at: *resets_at,
-                    period_seconds: *period_seconds,
-                    format: QuotaFormat::Percent,
-                    used_value: None,
-                    limit_value: None,
-                    unit: None,
-                    estimated: false,
-                    source_note: None,
-                })
+    let quotas: Vec<QuotaWindow> = BUCKETS
+        .iter()
+        .filter_map(|(bucket_id, quota_id, label, period_seconds)| {
+            let (remaining, resets_at) = found.get(*bucket_id)?;
+            Some(QuotaWindow {
+                id: (*quota_id).into(),
+                label: (*label).into(),
+                used_percent: ((1.0 - remaining.clamp(0.0, 1.0)) * 100.0).round(),
+                resets_at: *resets_at,
+                period_seconds: *period_seconds,
+                format: QuotaFormat::Percent,
+                used_value: None,
+                limit_value: None,
+                unit: None,
+                estimated: false,
+                source_note: None,
             })
-            .collect(),
-    )
+        })
+        .collect();
+    (!quotas.is_empty()).then_some(quotas)
 }
 
 pub fn parse_plan(value: &Value) -> Option<String> {
@@ -372,5 +371,20 @@ mod tests {
         let quotas = build_legacy_quotas(parse_quota_buckets(&buckets));
         assert_eq!(quotas[0].id, "geminiPro");
         assert_eq!(quotas[0].used_percent, 50.0);
+    }
+
+    #[test]
+    fn summaries_without_usable_buckets_are_no_data() {
+        for data in [
+            json!({"response": {"groups": []}}),
+            json!({"groups": [{"buckets": [
+                {"bucketId": "gemini-5h", "remainingFraction": 1.0, "disabled": true}
+            ]}]}),
+            json!({"groups": [{"buckets": [
+                {"bucketId": "unknown", "remainingFraction": 0.5}
+            ]}]}),
+        ] {
+            assert!(parse_quota_summary(&data).is_none(), "{data}");
+        }
     }
 }
